@@ -1799,6 +1799,7 @@ class JobManager:
         voice_id: str = "",
         model_id: str = "",
         style_prompt: str = "",
+        voice_settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Generate voiceover directly via ElevenLabs, Google AI Studio, or local Pocket-TTS and stage it."""
         clean_text = (text or "").strip()
@@ -1879,7 +1880,7 @@ class JobManager:
                 m_id = (model_id or settings["elevenlabs_model_id"] or voice_sync.DEFAULT_MODEL_ID).strip()
                 self.hub.append_log(f"[tts] ElevenLabs synthesize ({word_cnt} words, voice={v_id}, model={m_id})", "cmd")
                 mp3_path, payload, cached = voice_sync.synthesize_elevenlabs_text(
-                    clean_text, api_key, cache_dir, voice_id=v_id, model_id=m_id
+                    clean_text, api_key, cache_dir, voice_id=v_id, model_id=m_id, voice_settings=voice_settings
                 )
                 alignment = payload.get("normalized_alignment") or payload.get("alignment") or {}
                 meta = self.save_upload(
@@ -2684,6 +2685,7 @@ def _make_handler(manager: JobManager):
                         voice_id=str(body.get("voice_id") or ""),
                         model_id=str(body.get("model_id") or ""),
                         style_prompt=str(body.get("style_prompt") or ""),
+                        voice_settings=body.get("voice_settings") if isinstance(body.get("voice_settings"), dict) else None,
                     )
                 except (ValueError, RuntimeError) as exc:
                     self._send_json(400, {"error": str(exc)})

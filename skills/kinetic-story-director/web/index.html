@@ -154,6 +154,24 @@
               <span class="field-meta" id="scriptMeta">0 words · 0 chars · ~0s spoken</span>
             </div>
             <textarea id="scriptInput" class="text-input" rows="4" placeholder="Paste the full spoken script here (or plan one in Studio Chat on the right)…"></textarea>
+            <div class="voice-sliders-box" id="voiceSlidersBox" style="margin-top:10px;padding:10px 12px;border:1px solid rgba(148,163,184,0.22);border-radius:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;font-size:12px;">
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span style="display:flex;justify-content:space-between;"><span>Speed</span><strong id="vsSpeedVal">1.00x</strong></span>
+                <input type="range" id="vsSpeed" min="0.7" max="1.2" step="0.02" value="1.0" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span style="display:flex;justify-content:space-between;"><span>Stability</span><strong id="vsStabilityVal">0.42</strong></span>
+                <input type="range" id="vsStability" min="0" max="1" step="0.02" value="0.42" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span style="display:flex;justify-content:space-between;"><span>Similarity</span><strong id="vsSimilarityVal">0.78</strong></span>
+                <input type="range" id="vsSimilarity" min="0" max="1" step="0.02" value="0.78" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">
+                <span style="display:flex;justify-content:space-between;"><span>Style Exaggeration</span><strong id="vsStyleVal">0.32</strong></span>
+                <input type="range" id="vsStyle" min="0" max="1" step="0.02" value="0.32" />
+              </label>
+            </div>
             <div class="comp-preview-box" id="compPreviewBox" hidden>
               <div class="comp-head">
                 <div class="comp-meta">

@@ -734,6 +734,10 @@ async function generateVoiceoverFromText(text, opts = {}) {
 
   state.ttsGenerating = true;
   updateTtsStatusUI();
+  const vsSpeed = parseFloat(document.getElementById("vsSpeed")?.value || "1.0");
+  const vsStability = parseFloat(document.getElementById("vsStability")?.value || "0.42");
+  const vsSimilarity = parseFloat(document.getElementById("vsSimilarity")?.value || "0.78");
+  const vsStyle = parseFloat(document.getElementById("vsStyle")?.value || "0.32");
   try {
     const res = await fetch("/api/tts", {
       method: "POST",
@@ -742,6 +746,13 @@ async function generateVoiceoverFromText(text, opts = {}) {
         text: cleanText,
         provider,
         voice_id: voiceId,
+        voice_settings: {
+          speed: vsSpeed,
+          stability: vsStability,
+          similarity_boost: vsSimilarity,
+          style: vsStyle,
+          use_speaker_boost: true,
+        },
       }),
     });
     const data = await res.json();
@@ -1875,5 +1886,19 @@ async function init() {
     if (e.target === el.lightbox) el.lightbox.hidden = true;
   });
 }
+
+// Live labels for Voice Settings sliders
+[
+  ["vsSpeed", "vsSpeedVal", (v) => `${parseFloat(v).toFixed(2)}x`],
+  ["vsStability", "vsStabilityVal", (v) => parseFloat(v).toFixed(2)],
+  ["vsSimilarity", "vsSimilarityVal", (v) => parseFloat(v).toFixed(2)],
+  ["vsStyle", "vsStyleVal", (v) => parseFloat(v).toFixed(2)],
+].forEach(([inputId, labelId, fmt]) => {
+  const inp = document.getElementById(inputId);
+  const lbl = document.getElementById(labelId);
+  if (inp && lbl) {
+    inp.addEventListener("input", () => { lbl.textContent = fmt(inp.value); });
+  }
+});
 
 init();
