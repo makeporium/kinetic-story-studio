@@ -27,7 +27,11 @@
           <p class="history-note" id="historyNote">Checking visual plan history…</p>
         </div>
         <div class="head-controls">
-          <button type="button" class="btn-secondary settings-btn" id="openSettingsBtn" title="Configure ElevenLabs & Google AI Studio API keys">
+          <div class="segmented mode-seg" id="appModeSeg" role="group" aria-label="Workspace Section">
+            <button type="button" class="seg-btn active" data-app-mode="studio">Studio</button>
+            <button type="button" class="seg-btn" data-app-mode="after-video">After Video</button>
+          </div>
+          <button type="button" class="btn-secondary settings-btn" id="openSettingsBtn" title="Configure ElevenLabs, Google AI Studio &amp; YouTube API keys">
             <span class="key-dot" id="apiKeyDot"></span>
             API Settings
           </button>
@@ -154,24 +158,6 @@
               <span class="field-meta" id="scriptMeta">0 words · 0 chars · ~0s spoken</span>
             </div>
             <textarea id="scriptInput" class="text-input" rows="4" placeholder="Paste the full spoken script here (or plan one in Studio Chat on the right)…"></textarea>
-            <div class="voice-sliders-box" id="voiceSlidersBox" style="margin-top:10px;padding:10px 12px;border:1px solid rgba(148,163,184,0.22);border-radius:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;font-size:12px;">
-              <label style="display:flex;flex-direction:column;gap:4px;">
-                <span style="display:flex;justify-content:space-between;"><span>Speed</span><strong id="vsSpeedVal">1.00x</strong></span>
-                <input type="range" id="vsSpeed" min="0.7" max="1.2" step="0.02" value="1.0" />
-              </label>
-              <label style="display:flex;flex-direction:column;gap:4px;">
-                <span style="display:flex;justify-content:space-between;"><span>Stability</span><strong id="vsStabilityVal">0.42</strong></span>
-                <input type="range" id="vsStability" min="0" max="1" step="0.02" value="0.42" />
-              </label>
-              <label style="display:flex;flex-direction:column;gap:4px;">
-                <span style="display:flex;justify-content:space-between;"><span>Similarity</span><strong id="vsSimilarityVal">0.78</strong></span>
-                <input type="range" id="vsSimilarity" min="0" max="1" step="0.02" value="0.78" />
-              </label>
-              <label style="display:flex;flex-direction:column;gap:4px;">
-                <span style="display:flex;justify-content:space-between;"><span>Style Exaggeration</span><strong id="vsStyleVal">0.32</strong></span>
-                <input type="range" id="vsStyle" min="0" max="1" step="0.02" value="0.32" />
-              </label>
-            </div>
             <div class="comp-preview-box" id="compPreviewBox" hidden>
               <div class="comp-head">
                 <div class="comp-meta">
@@ -420,6 +406,23 @@
 
         <div class="settings-section">
           <div class="label-row">
+            <label for="setYoutubeKey">YouTube Data API v3 Key (Optional Live Stats)</label>
+            <span class="status-pill" id="youtubeStatusPill">Not set</span>
+          </div>
+          <div class="key-input-row">
+            <input type="password" id="setYoutubeKey" class="text-input" placeholder="AIza… (free quota — enables 1-click views/likes/comments sync)" autocomplete="off" />
+            <button type="button" class="btn-secondary dir-btn toggle-vis-btn" data-target="setYoutubeKey">Show</button>
+            <button type="button" class="btn-secondary dir-btn" id="clearYoutubeBtn">Clear</button>
+          </div>
+          <div class="field-group">
+            <label for="setYoutubeChannelId" class="sub-label">Channel ID (optional, e.g. UCqaJFhzM49ygDHkwbXRnxdw)</label>
+            <input type="text" id="setYoutubeChannelId" class="text-input" placeholder="UC…" />
+          </div>
+          <p class="field-caption">Public stats sync automatically with a free key. Private metrics (CTR, AVD, Stayed-to-watch) can be logged manually in After Video → Analytics.</p>
+        </div>
+
+        <div class="settings-section">
+          <div class="label-row">
             <label>Default Script Voiceover Generator</label>
             <span class="field-meta">You can also switch anytime in Voiceover or Studio Chat</span>
           </div>
@@ -441,11 +444,226 @@
     </div>
   </div>
 
+  <!-- AFTER VIDEO WORKSPACE (1. Thumbnails -> 2. SEO -> 3. Analytics) -->
+  <section class="av-shell" id="afterVideoShell" hidden aria-label="After Video Workspace">
+    <header class="av-head">
+      <div class="av-brand">
+        <button type="button" class="btn-secondary av-back-btn" id="avBackToStudioBtn">← Studio</button>
+        <div class="av-title-group">
+          <h1 class="wordmark">After Video</h1>
+          <span class="av-sub">Thumbnails · YouTube SEO · Reach Analytics &amp; Next-Upload Timing</span>
+        </div>
+      </div>
+
+      <nav class="segmented av-tabs" id="avTabSeg" role="tablist" aria-label="After Video Sections">
+        <button type="button" class="seg-btn active" data-av-tab="thumbnails" role="tab" aria-selected="true">1. Thumbnails</button>
+        <button type="button" class="seg-btn" data-av-tab="seo" role="tab" aria-selected="false">2. SEO</button>
+        <button type="button" class="seg-btn" data-av-tab="analytics" role="tab" aria-selected="false">3. Analytics</button>
+      </nav>
+
+      <div class="av-head-right">
+        <select id="avBackendSelect" class="av-backend-select" title="AI Engine used for concepts, SEO, and analytics"></select>
+        <button type="button" class="btn-secondary settings-btn" id="avOpenSettingsBtn">API Settings</button>
+      </div>
+    </header>
+
+    <div class="av-status-bar" id="avStatusBar" hidden></div>
+
+    <div class="av-body">
+      <!-- SHARED SCRIPT BAR (Visible on Thumbnails & SEO tabs) -->
+      <div class="av-card av-shared-script" id="avSharedScriptCard">
+        <div class="av-shared-head">
+          <div class="av-shared-title">
+            <strong>Video Script</strong>
+            <span class="field-meta" id="avScriptMeta">0 words · shared across Thumbnails &amp; SEO</span>
+          </div>
+          <div class="av-shared-meta-inputs">
+            <input type="text" id="avChannelName" class="text-input av-mini-input" value="The Margin Files" placeholder="Channel name" />
+            <select id="avLanguage" class="av-mini-select" aria-label="Video language">
+              <option value="Hinglish">Hinglish</option>
+              <option value="Hindi">Hindi</option>
+              <option value="English">English</option>
+            </select>
+            <select id="avFormatType" class="av-mini-select" aria-label="Video format">
+              <option value="short">9:16 Short</option>
+              <option value="long">16:9 Long-form</option>
+            </select>
+            <button type="button" class="btn-secondary av-compact-btn" id="avPullScriptBtn">Pull from Studio</button>
+          </div>
+        </div>
+        <textarea id="avScriptInput" class="text-input" rows="3" placeholder="Paste the finished video script here (or click Pull from Studio)…"></textarea>
+      </div>
+
+      <!-- TAB 1: THUMBNAILS -->
+      <div class="av-pane" id="avPaneThumbnails">
+        <div class="av-grid-2">
+          <div class="av-card av-controls-card">
+            <div class="av-card-head">
+              <h2>Thumbnail Designer</h2>
+              <button type="button" class="btn-secondary av-compact-btn" id="avThumbAiBtn">✨ Generate Concept (AI)</button>
+            </div>
+
+            <div class="av-form-row-2">
+              <div class="field-group">
+                <label for="avThumbPreset">Visual Style</label>
+                <select id="avThumbPreset"></select>
+              </div>
+              <div class="field-group">
+                <label for="avThumbRatio">Output Size</label>
+                <select id="avThumbRatio">
+                  <option value="9:16">9:16 Short Cover (1080×1920)</option>
+                  <option value="16:9">16:9 YouTube Thumb (1280×720)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="avThumbHeadline">Headline (2–5 punchy words)</label>
+              <input type="text" id="avThumbHeadline" class="text-input" placeholder="e.g. NOODLES TO SMARTPHONES" maxlength="60" />
+            </div>
+
+            <div class="field-group">
+              <label for="avThumbSubline">Subline (optional curiosity hook)</label>
+              <input type="text" id="avThumbSubline" class="text-input" placeholder="e.g. How Samsung started in 1938" maxlength="90" />
+            </div>
+
+            <div class="av-form-row-3">
+              <div class="field-group">
+                <label for="avThumbBadge">Kicker / Badge</label>
+                <input type="text" id="avThumbBadge" class="text-input" placeholder="CASE STUDY" maxlength="28" />
+              </div>
+              <div class="field-group">
+                <label for="avThumbAccentWord">Highlight Word</label>
+                <input type="text" id="avThumbAccentWord" class="text-input" placeholder="SMARTPHONES" maxlength="28" />
+              </div>
+              <div class="field-group">
+                <label for="avThumbStat">Stat Callout</label>
+                <input type="text" id="avThumbStat" class="text-input" placeholder="1938 / $10B" maxlength="24" />
+              </div>
+            </div>
+
+            <div class="av-form-row-2">
+              <div class="field-group">
+                <label>Backdrop Photo (optional)</label>
+                <div class="av-upload-row">
+                  <input type="file" id="avThumbBgInput" accept=".png,.jpg,.jpeg,.webp,image/*" hidden />
+                  <button type="button" class="btn-secondary av-compact-btn" id="avThumbBgBtn">Upload Photo</button>
+                  <span class="field-meta" id="avThumbBgLabel">Editorial dark gradient</span>
+                  <button type="button" class="link-btn" id="avThumbBgClearBtn" hidden>Clear</button>
+                </div>
+              </div>
+              <div class="field-group av-check-wrap">
+                <label class="av-checkbox-label">
+                  <input type="checkbox" id="avThumbIncludeLogo" checked />
+                  <span>Stamp channel logo watermark</span>
+                </label>
+                <span class="field-caption" id="avBrandLogoNote">Uses ~/.kinetic-studio/brand_logo.png</span>
+              </div>
+            </div>
+
+            <div class="av-cta-strip">
+              <button type="button" class="btn-primary" id="avThumbRenderBtn">Render 3 Thumbnails</button>
+            </div>
+
+            <div class="field-group" id="avThumbPromptWrap" hidden>
+              <div class="label-row">
+                <label for="avThumbPromptText">AI Backdrop Image Prompt</label>
+                <button type="button" class="link-btn" data-copy-target="avThumbPromptText">Copy</button>
+              </div>
+              <textarea id="avThumbPromptText" class="text-input av-mono-box" rows="3" readonly></textarea>
+              <p class="field-caption" id="avThumbVisualDir"></p>
+            </div>
+          </div>
+
+          <div class="av-card av-gallery-card">
+            <div class="av-card-head">
+              <h2>Generated Variations</h2>
+              <span class="field-meta" id="avThumbGalleryMeta">3 crisp local PNG layouts</span>
+            </div>
+            <div class="av-thumb-grid" id="avThumbGrid">
+              <div class="av-empty">Paste a script and click <strong>Generate Concept (AI)</strong> or enter a headline, then click <strong>Render 3 Thumbnails</strong>.</div>
+            </div>
+
+            <div class="av-history-strip" id="avThumbHistoryWrap" hidden>
+              <h3>Recent Thumbnail Sets</h3>
+              <div class="av-history-list" id="avThumbHistoryList"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: SEO -->
+      <div class="av-pane" id="avPaneSeo" hidden>
+        <div class="av-card av-seo-toolbar">
+          <div>
+            <h2>YouTube Upload SEO Pack</h2>
+            <p class="field-caption">Generates titles, full description, hashtags, tags (&le;500 chars), pinned comment &amp; all YouTube Studio settings from your script via real AI.</p>
+          </div>
+          <div class="av-cta-group">
+            <button type="button" class="btn-secondary" id="avSeoCopyAllBtn" disabled>Copy Full Pack (.txt)</button>
+            <button type="button" class="btn-secondary" id="avSeoExportJsonBtn" disabled>Export JSON</button>
+            <button type="button" class="btn-primary" id="avSeoGenerateBtn">Generate SEO Pack (AI)</button>
+          </div>
+        </div>
+
+        <div id="avSeoResult" class="av-seo-empty av-card">
+          Paste your script above and click <strong>Generate SEO Pack (AI)</strong> to build your complete upload-ready YouTube metadata kit.
+        </div>
+
+        <div class="av-card av-history-strip" id="avSeoHistoryWrap" hidden>
+          <h3>Saved SEO Packs</h3>
+          <div class="av-history-list" id="avSeoHistoryList"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: ANALYTICS -->
+      <div class="av-pane" id="avPaneAnalytics" hidden>
+        <div class="av-analytics-layout">
+          <aside class="av-card av-videos-sidebar">
+            <div class="av-card-head">
+              <h2>Tracked Videos</h2>
+              <button type="button" class="btn-secondary av-compact-btn" id="avToggleAddVideoBtn">+ Add</button>
+            </div>
+            <p class="field-caption" id="avYtSyncStatus">Checking YouTube Data API status…</p>
+
+            <form id="avAddVideoForm" class="av-inline-form" hidden>
+              <input type="text" id="avVidTitle" class="text-input" placeholder="Video title" required />
+              <input type="text" id="avVidUrl" class="text-input" placeholder="YouTube URL or Video ID (optional)" />
+              <div class="av-form-row-2">
+                <select id="avVidFormat">
+                  <option value="short">Short (9:16)</option>
+                  <option value="long">Long-form (16:9)</option>
+                </select>
+                <input type="datetime-local" id="avVidPublished" class="text-input" title="Published date & time" />
+              </div>
+              <div class="av-form-actions">
+                <button type="button" class="btn-secondary av-compact-btn" id="avCancelAddVideoBtn">Cancel</button>
+                <button type="submit" class="btn-primary av-compact-btn">Save Video</button>
+              </div>
+            </form>
+
+            <div class="av-video-list" id="avVideoList">
+              <div class="av-empty">No videos tracked yet. Click <strong>+ Add</strong> after publishing a video to track real views, velocity, and reach plateau.</div>
+            </div>
+          </aside>
+
+          <main class="av-analytics-main" id="avAnalyticsDetail">
+            <div class="av-card av-empty-lg">
+              <h3>Real Video Analytics &amp; Next-Upload Advisor</h3>
+              <p>Track actual video stats over time (manually from YouTube Studio or via a free YouTube Data API v3 key). Once you log snapshots, the velocity analyzer detects when reach slows or stops and asks AI exactly when to upload your next video.</p>
+            </div>
+          </main>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <div class="lightbox" id="lightbox" hidden>
     <button type="button" class="lightbox-close" id="lightboxClose" aria-label="Close preview">×</button>
     <img id="lightboxImg" alt="QA Preview" />
   </div>
 
   <script type="module" src="/app.js"></script>
+  <script type="module" src="/after_video.js"></script>
 </body>
 </html>

@@ -37,6 +37,7 @@ WEB_DIR = SKILL_ROOT / "web"
 DEFAULT_PROJECTS_DIR = REPO_ROOT / "Projects"
 
 sys.path.insert(0, str(SCRIPTS_DIR))
+import after_video  # noqa: E402
 import history_db  # noqa: E402
 import script_comprehension  # noqa: E402
 import voice_sync  # noqa: E402
@@ -662,6 +663,124 @@ def list_voices_for_provider(provider: str) -> dict[str, Any]:
             "source": "builtin",
             "warning": str(exc),
         }
+
+
+def run_ai_prompt(
+    prompt: str,
+    *,
+    system_prompt: str = "",
+    backend: str = "auto",
+    agent_id: str | None = None,
+    hub: Any | None = None,
+    label: str = "After Video AI",
+    temperature: float = 0.5,
+) -> tuple[str, str, str]:
+    """Run a one-shot AI prompt via Antigravity CLI (agy), Claude Code, or Gemini API."""
+    settings = voice_sync.load_studio_settings()
+    gemini_key = voice_sync.resolve_provider_api_key("aistudio", prefer_settings=True)
+    req_backend = (backend or "auto").strip().lower()
+
+    # Default cleanly to installed agy CLI (uses connected Antigravity account).
+    # Use Gemini API when explicitly selected or when agy CLI is unavailable.
+    use_gemini = bool(gemini_key) and req_backend in ("aistudio", "gemini")
+    if req_backend == "auto" and not any(a["available"] and a["id"] == "agy" for a in detect_available_agents()):
+        use_gemini = bool(gemini_key)
+
+    if use_gemini:
+        chat_model = settings.get("gemini_chat_model") or voice_sync.DEFAULT_AISTUDIO_CHAT_MODEL
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{chat_model}:generateContent"
+        if hub is not None:
+            hub.begin_op("after_video", f"{label} · {chat_model}", f"Running {label} via {chat_model}...", est_sec=8.0)
+            hub.append_log(f"[after_video] POST Google AI Studio ({chat_model})", "cmd")
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature},
+        }
+        if system_prompt:
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        try:
+            resp = requests.post(
+                url,
+                headers={"x-goog-api-key": gemini_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=75,
+            )
+            if resp.status_code != 200:
+                raise ValueError(f"Google AI Studio error {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+            parts: list[str] = []
+            for cand in data.get("candidates", []):
+                for part in (cand.get("content") or {}).get("parts", []):
+                    if part.get("text"):
+                        parts.append(part["text"])
+            reply = "\n".join(parts).strip()
+            if not reply:
+                raise ValueError("Google AI Studio returned an empty reply.")
+            if hub is not None:
+                hub.append_log(f"[after_video] {chat_model} finished ({len(reply)} chars)", "agent")
+                hub.end_op(f"Ready — {label} complete")
+            return reply, "aistudio", chat_model
+        except Exception as exc:
+            if hub is not None:
+                hub.append_log(f"[after_video] Error: {exc}", "stderr")
+                hub.end_op(f"{label} error")
+            raise
+
+    avail = [a["id"] for a in detect_available_agents() if a["available"]]
+    if req_backend in ("agy", "claude", "codex", "opencode") and req_backend in avail:
+        chosen = req_backend
+    elif agent_id and agent_id in avail:
+        chosen = agent_id
+    elif "agy" in avail:
+        chosen = "agy"
+    elif avail:
+        chosen = avail[0]
+    else:
+        raise ValueError(
+            "No AI backend available. Ensure Antigravity CLI ('agy') is installed or add a Google AI Studio API key in API Settings."
+        )
+
+    cli_prompt = (
+        (f"{system_prompt}\n\n" if system_prompt else "")
+        + "IMPORTANT: Reply with the requested output ONLY. Do NOT read/edit repository files or run shell commands.\n\n"
+        + prompt
+    )
+    cmd = build_agent_command(
+        chosen,
+        None,
+        REPO_ROOT,
+        custom_prompt=cli_prompt,
+        stream_json=True,
+        disable_slash_commands=(chosen == "agy"),
+    )
+    if hub is not None:
+        hub.begin_op("after_video", f"{label} · {chosen}", f"Running {label} via {AGENT_SPECS[chosen]['name']}...", est_sec=16.0)
+        hub.append_log(f"[after_video] {label} -> {AGENT_SPECS[chosen]['name']} CLI ({chosen})", "cmd")
+    try:
+        rc, raw_lines, reply = _stream_process(
+            cmd,
+            REPO_ROOT,
+            parse_stream_json=True,
+            on_log=(lambda msg, st, hint: hub.append_log(msg, st, action_hint=hint)) if hub is not None else None,
+            on_action=(lambda act: hub.update_state(current_action=act)) if hub is not None else None,
+            on_proc=(lambda p: hub.update_state(active_pid=p.pid if p else None, active_cmd=f"after_video:{chosen}" if p else "")) if hub is not None else None,
+            timeout_sec=120.0,
+        )
+        if rc != 0:
+            err_tail = "\n".join(raw_lines[-6:]) if raw_lines else reply
+            raise ValueError(f"{AGENT_SPECS[chosen]['name']} CLI failed (exit {rc}): {err_tail[:300]}")
+        reply = (reply or "").strip()
+        if not reply:
+            raise ValueError(f"{AGENT_SPECS[chosen]['name']} CLI returned an empty response.")
+        if hub is not None:
+            hub.append_log(f"[after_video] {label} complete ({len(reply)} chars)", "agent")
+            hub.end_op(f"Ready — {label} complete")
+        return reply, chosen, AGENT_SPECS[chosen]["name"]
+    except Exception as exc:
+        if hub is not None:
+            hub.append_log(f"[after_video] {exc}", "stderr")
+            hub.end_op(f"{label} error")
+        raise
 
 
 def run_studio_chat(
@@ -1799,7 +1918,6 @@ class JobManager:
         voice_id: str = "",
         model_id: str = "",
         style_prompt: str = "",
-        voice_settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Generate voiceover directly via ElevenLabs, Google AI Studio, or local Pocket-TTS and stage it."""
         clean_text = (text or "").strip()
@@ -1880,7 +1998,7 @@ class JobManager:
                 m_id = (model_id or settings["elevenlabs_model_id"] or voice_sync.DEFAULT_MODEL_ID).strip()
                 self.hub.append_log(f"[tts] ElevenLabs synthesize ({word_cnt} words, voice={v_id}, model={m_id})", "cmd")
                 mp3_path, payload, cached = voice_sync.synthesize_elevenlabs_text(
-                    clean_text, api_key, cache_dir, voice_id=v_id, model_id=m_id, voice_settings=voice_settings
+                    clean_text, api_key, cache_dir, voice_id=v_id, model_id=m_id
                 )
                 alignment = payload.get("normalized_alignment") or payload.get("alignment") or {}
                 meta = self.save_upload(
@@ -2456,7 +2574,7 @@ def _make_handler(manager: JobManager):
             if path == "/" or path == "/index.html":
                 self._serve_file(WEB_DIR / "index.html")
                 return
-            if path in ("/styles.css", "/app.js"):
+            if path in ("/styles.css", "/app.js", "/after_video.js"):
                 self._serve_file(WEB_DIR / path.lstrip("/"))
                 return
 
@@ -2495,6 +2613,35 @@ def _make_handler(manager: JobManager):
 
             if path == "/api/cloned-voices":
                 self._send_json(200, {"voices": voice_sync.list_cloned_voices(), "all_pockettts": voice_sync.list_pocket_tts_voices()})
+                return
+
+            if path == "/api/after-video/state":
+                summary = voice_sync.public_settings_summary()
+                st = after_video.get_after_video_state()
+                st["agents"] = detect_available_agents()
+                st["settings"] = {
+                    "gemini_configured": summary["gemini_configured"],
+                    "youtube_configured": summary["youtube_configured"],
+                    "youtube_channel_id": summary["youtube_channel_id"],
+                }
+                self._send_json(200, st)
+                return
+
+            if path.startswith("/api/after-video/media/"):
+                parts = path.split("/")
+                if len(parts) != 6:
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                kind, fname = parts[4], urllib.parse.unquote(parts[5])
+                base_dir = after_video.THUMBS_DIR if kind == "thumbnails" else (after_video.BG_DIR if kind == "backgrounds" else None)
+                if base_dir is None:
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                target = (base_dir / fname).resolve()
+                if not target.is_relative_to(base_dir):
+                    self._send_json(403, {"error": "Forbidden path"})
+                    return
+                self._serve_file(target)
                 return
 
             if path == "/api/settings":
@@ -2629,6 +2776,23 @@ def _make_handler(manager: JobManager):
 
             self._send_json(404, {"error": "Not found"})
 
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path.startswith("/api/after-video/videos/") and len(path.split("/")) == 5:
+                try:
+                    vid_id = int(path.split("/")[4])
+                    deleted = after_video.delete_tracked_video(vid_id)
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid video ID"})
+                    return
+                if not deleted:
+                    self._send_json(404, {"error": "Tracked video not found"})
+                    return
+                self._send_json(200, {"deleted": True})
+                return
+            self._send_json(404, {"error": "Not found"})
+
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -2646,6 +2810,239 @@ def _make_handler(manager: JobManager):
                     self._send_json(400, {"error": str(exc)})
                     return
                 self._send_json(200, meta)
+                return
+
+            if path == "/api/after-video/thumbnail-bg":
+                raw_name = urllib.parse.unquote(self.headers.get("X-Filename", "backdrop.png"))
+                body = self.rfile.read(length)
+                try:
+                    meta = after_video.save_background_image(raw_name, body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, meta)
+                return
+
+            if path == "/api/after-video/thumbnail-concept":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    script_txt = str(body.get("script") or "").strip()
+                    if len(script_txt.split()) < 5:
+                        raise ValueError("Paste a script (at least 5 words) first.")
+                    preset_id = str(body.get("preset_id") or "margin_files")
+                    preset = after_video.THUMBNAIL_PRESETS.get(preset_id) or after_video.THUMBNAIL_PRESETS["margin_files"]
+                    prompt = after_video.build_thumbnail_concept_prompt(
+                        script=script_txt,
+                        channel_name=str(body.get("channel_name") or "The Margin Files"),
+                        aspect_ratio=str(body.get("aspect_ratio") or "9:16"),
+                        style_name=preset["name"],
+                    )
+                    reply, b_id, model = run_ai_prompt(
+                        prompt,
+                        backend=str(body.get("backend") or "auto"),
+                        hub=manager.hub,
+                        label="Thumbnail Concept",
+                        temperature=0.65,
+                    )
+                    concept = after_video.extract_json_block(reply)
+                    concept["backend"] = b_id
+                    concept["model"] = model
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Thumbnail concept failed: {exc}"})
+                    return
+                self._send_json(200, concept)
+                return
+
+            if path == "/api/after-video/thumbnail-generate":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    bg_fname = str(body.get("bg_filename") or "").strip()
+                    bg_path = None
+                    if bg_fname:
+                        cand = (after_video.BG_DIR / Path(bg_fname).name).resolve()
+                        if cand.is_relative_to(after_video.BG_DIR) and cand.is_file():
+                            bg_path = cand
+                    headline = str(body.get("headline") or "").strip()
+                    if not headline:
+                        raise ValueError("Enter a thumbnail headline (or click Generate Concept with AI first).")
+                    subline = str(body.get("subline") or "").strip()
+                    badge = str(body.get("badge") or "").strip()
+                    accent_word = str(body.get("accent_word") or "").strip()
+                    stat_callout = str(body.get("stat_callout") or "").strip()
+                    preset_id = str(body.get("preset_id") or "margin_files")
+                    aspect_ratio = "16:9" if body.get("aspect_ratio") == "16:9" else "9:16"
+                    include_logo = bool(body.get("include_logo", True))
+                    files = after_video.render_thumbnail_variants(
+                        headline=headline,
+                        subline=subline,
+                        badge=badge,
+                        accent_word=accent_word,
+                        stat_callout=stat_callout,
+                        preset_id=preset_id,
+                        aspect_ratio=aspect_ratio,
+                        bg_path=bg_path,
+                        include_logo=include_logo,
+                    )
+                    rec = after_video.save_thumbnail_record(
+                        headline=headline,
+                        subline=subline,
+                        badge=badge,
+                        accent_word=accent_word,
+                        stat_callout=stat_callout,
+                        preset_id=preset_id,
+                        aspect_ratio=aspect_ratio,
+                        image_prompt=str(body.get("image_prompt") or ""),
+                        files=files,
+                        script=str(body.get("script") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Thumbnail render failed: {exc}"})
+                    return
+                self._send_json(200, rec)
+                return
+
+            if path == "/api/after-video/seo-generate":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    script_txt = str(body.get("script") or "").strip()
+                    if len(script_txt.split()) < 5:
+                        raise ValueError("Paste a script (at least 5 words) to generate SEO metadata.")
+                    channel_name = str(body.get("channel_name") or "The Margin Files").strip()
+                    language = str(body.get("language") or "Hinglish").strip()
+                    format_type = "long" if body.get("format_type") == "long" else "short"
+                    prompt = after_video.build_seo_prompt(script_txt, channel_name, language, format_type)
+                    reply, b_id, model = run_ai_prompt(
+                        prompt,
+                        backend=str(body.get("backend") or "auto"),
+                        hub=manager.hub,
+                        label="YouTube SEO Pack",
+                        temperature=0.45,
+                    )
+                    pack = after_video.extract_json_block(reply)
+                    rec = after_video.save_seo_pack(
+                        pack=pack,
+                        channel_name=channel_name,
+                        language=language,
+                        format_type=format_type,
+                        script=script_txt,
+                        backend=b_id,
+                        model=model,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"SEO generation failed: {exc}"})
+                    return
+                self._send_json(200, rec)
+                return
+
+            if path == "/api/after-video/videos":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    vid = after_video.add_tracked_video(
+                        title=str(body.get("title") or ""),
+                        youtube_url_or_id=str(body.get("youtube_url") or ""),
+                        format_type=str(body.get("format_type") or "short"),
+                        published_at=str(body.get("published_at") or ""),
+                        notes=str(body.get("notes") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(201, vid)
+                return
+
+            if path.startswith("/api/after-video/videos/") and path.endswith("/snapshot"):
+                try:
+                    vid_id = int(path.split("/")[4])
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    def _opt_int(k: str) -> int | None:
+                        v = body.get(k)
+                        return None if v in (None, "") else int(v)
+                    def _opt_float(k: str) -> float | None:
+                        v = body.get(k)
+                        return None if v in (None, "") else float(v)
+                    after_video.add_snapshot(
+                        vid_id,
+                        views=int(body.get("views") or 0),
+                        likes=int(body.get("likes") or 0),
+                        comments=int(body.get("comments") or 0),
+                        shares=_opt_int("shares"),
+                        impressions=_opt_int("impressions"),
+                        ctr_pct=_opt_float("ctr_pct"),
+                        avg_view_duration_sec=_opt_float("avg_view_duration_sec"),
+                        stayed_to_watch_pct=_opt_float("stayed_to_watch_pct"),
+                        subs_gained=_opt_int("subs_gained"),
+                        recorded_at=str(body.get("recorded_at") or ""),
+                        source="manual",
+                    )
+                    detail = after_video.get_tracked_video_detail(vid_id)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid snapshot payload: {exc}"})
+                    return
+                self._send_json(200, detail)
+                return
+
+            if path.startswith("/api/after-video/videos/") and path.endswith("/sync-youtube"):
+                try:
+                    vid_id = int(path.split("/")[4])
+                    video = after_video.get_tracked_video_detail(vid_id)
+                    yt_key = voice_sync.resolve_provider_api_key("youtube", prefer_settings=True) or ""
+                    stats = after_video.fetch_youtube_video_stats(video.get("youtube_id") or "", yt_key)
+                    after_video.add_snapshot(
+                        vid_id,
+                        views=stats["views"],
+                        likes=stats["likes"],
+                        comments=stats["comments"],
+                        source="youtube_api",
+                    )
+                    detail = after_video.get_tracked_video_detail(vid_id)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"YouTube sync failed: {exc}"})
+                    return
+                self._send_json(200, detail)
+                return
+
+            if path.startswith("/api/after-video/videos/") and path.endswith("/analyze"):
+                try:
+                    vid_id = int(path.split("/")[4])
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    video = after_video.get_tracked_video_detail(vid_id)
+                    if video["metrics"]["snapshot_count"] == 0:
+                        raise ValueError("Log at least 1 snapshot (or sync from YouTube) before running AI analysis.")
+                    all_vids = after_video.list_tracked_videos()
+                    prompt = after_video.build_analytics_prompt(video, video["metrics"], all_vids)
+                    reply, b_id, model = run_ai_prompt(
+                        prompt,
+                        backend=str(body.get("backend") or "auto"),
+                        hub=manager.hub,
+                        label="Analytics & Timing",
+                        temperature=0.35,
+                    )
+                    report = after_video.extract_json_block(reply)
+                    saved = after_video.save_analytics_report(vid_id, report, b_id, model)
+                    detail = after_video.get_tracked_video_detail(vid_id)
+                    detail["latest_report"] = saved
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"AI analysis failed: {exc}"})
+                    return
+                self._send_json(200, detail)
                 return
 
             if path == "/api/settings":
@@ -2685,7 +3082,6 @@ def _make_handler(manager: JobManager):
                         voice_id=str(body.get("voice_id") or ""),
                         model_id=str(body.get("model_id") or ""),
                         style_prompt=str(body.get("style_prompt") or ""),
-                        voice_settings=body.get("voice_settings") if isinstance(body.get("voice_settings"), dict) else None,
                     )
                 except (ValueError, RuntimeError) as exc:
                     self._send_json(400, {"error": str(exc)})

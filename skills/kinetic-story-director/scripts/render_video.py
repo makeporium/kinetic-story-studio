@@ -454,7 +454,7 @@ def run_full_render(
     else:
         silent_mp4.replace(final_mp4)
 
-    apply_brand_logo_outro(final_mp4, project_dir, float(timeline["duration_sec"]), w)
+    apply_brand_logo_outro(final_mp4, project_dir, float(timeline["duration_sec"]), w, h)
     qa = run_technical_qa(final_mp4, w, h, float(timeline["duration_sec"]), out_dir)
     exported = convert_video_format(final_mp4, export_fmt, out_dir, stem)
     print(f"[render_video] Exported: {exported} | QA passed: {qa['passed']} | Elapsed: {time.perf_counter() - t_start:.1f}s")
@@ -508,34 +508,138 @@ def find_brand_logo(project_dir: Path | None = None) -> Path | None:
     return None
 
 
+def _load_outro_meta(project_dir: Path | None = None) -> dict[str, str]:
+    defaults = {
+        "title": "THE MARGIN FILES",
+        "description": "Business. Money. Strategy. Power.",
+        "cta": "FOLLOW FOR MORE",
+    }
+    candidates = [Path.home() / ".kinetic-studio" / "brand_outro.json"]
+    if project_dir:
+        candidates.insert(0, project_dir / "brand_outro.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k in defaults:
+                        if isinstance(loaded.get(k), str) and loaded[k].strip():
+                            defaults[k] = loaded[k].strip()
+                    break
+            except Exception:
+                pass
+    return defaults
+
+
+def _render_black_endcard(logo_path: Path, out_png: Path, width: int, height: int, project_dir: Path | None = None) -> Path:
+    """Render a clean solid deep-black branded end-card with logo, title, description, and CTA."""
+    meta = _load_outro_meta(project_dir)
+    bg = Image.new("RGBA", (width, height), (11, 13, 18, 255))
+    draw = ImageDraw.Draw(bg)
+    is_vert = height >= width
+    accent = (197, 160, 89, 255)
+    ivory = (242, 237, 228, 255)
+    muted = (170, 164, 152, 255)
+
+    # Subtle corner brackets
+    m = int(min(width, height) * 0.055)
+    blen = int(min(width, height) * 0.055)
+    bw = max(3, int(min(width, height) * 0.004))
+    for (x0, y0, dx, dy) in [(m, m, 1, 1), (width - m, m, -1, 1), (m, height - m, 1, -1), (width - m, height - m, -1, -1)]:
+        draw.line([(x0, y0), (x0 + dx * blen, y0)], fill=(197, 160, 89, 170), width=bw)
+        draw.line([(x0, y0), (x0, y0 + dy * blen)], fill=(197, 160, 89, 170), width=bw)
+
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+
+    def _font(cands: list[str], sz: int) -> Any:
+        for fn in cands:
+            fp = win_fonts / fn
+            if fp.is_file():
+                try:
+                    return ImageFont.truetype(str(fp), size=sz)
+                except Exception:
+                    pass
+        return ImageFont.load_default()
+
+    font_title = _font(["georgiab.ttf", "timesbd.ttf", "segoeuib.ttf"], int(width * (0.062 if is_vert else 0.036)))
+    font_desc = _font(["segoeui.ttf", "arial.ttf"], int(width * (0.033 if is_vert else 0.019)))
+    font_cta = _font(["segoeuib.ttf", "arialbd.ttf"], int(width * (0.028 if is_vert else 0.016)))
+
+    logo = Image.open(logo_path).convert("RGBA")
+    logo_box = int(min(width, height) * (0.34 if is_vert else 0.28))
+    logo.thumbnail((logo_box, logo_box), Image.Resampling.LANCZOS)
+
+    # Vertical stack centered cleanly
+    gap1 = int(height * 0.026)
+    gap2 = int(height * 0.018)
+    gap3 = int(height * 0.024)
+    t_bb = draw.textbbox((0, 0), meta["title"], font=font_title)
+    d_bb = draw.textbbox((0, 0), meta["description"], font=font_desc)
+    c_bb = draw.textbbox((0, 0), meta["cta"], font=font_cta)
+    cta_h = (c_bb[3] - c_bb[1]) + 28
+    cta_w = (c_bb[2] - c_bb[0]) + 64
+    total_h = logo.height + gap1 + (t_bb[3] - t_bb[1]) + gap2 + 4 + gap2 + (d_bb[3] - d_bb[1]) + gap3 + cta_h
+    cur_y = (height - total_h) // 2
+
+    bg.alpha_composite(logo, ((width - logo.width) // 2, cur_y))
+    cur_y += logo.height + gap1
+
+    tw = t_bb[2] - t_bb[0]
+    draw.text(((width - tw) // 2 - t_bb[0], cur_y - t_bb[1]), meta["title"], font=font_title, fill=ivory)
+    cur_y += (t_bb[3] - t_bb[1]) + gap2
+
+    rw = int(min(width, height) * 0.22)
+    draw.rectangle(((width - rw) // 2, cur_y, (width + rw) // 2, cur_y + 4), fill=accent)
+    cur_y += 4 + gap2
+
+    dw = d_bb[2] - d_bb[0]
+    draw.text(((width - dw) // 2 - d_bb[0], cur_y - d_bb[1]), meta["description"], font=font_desc, fill=muted)
+    cur_y += (d_bb[3] - d_bb[1]) + gap3
+
+    cx0 = (width - cta_w) // 2
+    draw.rounded_rectangle((cx0, cur_y, cx0 + cta_w, cur_y + cta_h), radius=cta_h // 2, fill=(24, 27, 36, 255), outline=accent, width=2)
+    draw.text((cx0 + 32 - c_bb[0], cur_y + 14 - c_bb[1]), meta["cta"], font=font_cta, fill=accent)
+
+    bg.convert("RGB").save(out_png, format="PNG")
+    return out_png
+
+
 def apply_brand_logo_outro(
     mp4_path: Path,
     project_dir: Path | None,
     duration_sec: float,
     width: int = 1080,
+    height: int = 1920,
     outro_sec: float = 3.0,
 ) -> bool:
-    """Fade in the channel logo centered over the final ~3s of the video (zero audio drift)."""
+    """Fade the full video to solid black and show ONLY the clean branded logo end-card (zero overlap)."""
     logo = find_brand_logo(project_dir)
     if not logo or not mp4_path.is_file():
         return False
 
-    dur = max(1.0, float(duration_sec))
-    start_t = max(0.0, dur - float(outro_sec))
-    logo_w = max(180, int(width * 0.42))
+    dur = max(1.5, float(duration_sec))
+    outro_len = min(float(outro_sec), max(1.2, dur * 0.35))
+    start_t = max(0.0, dur - outro_len)
+    fade_d = 0.45
+    tmp_card = mp4_path.with_name(f"{mp4_path.stem}_endcard.png")
     tmp_out = mp4_path.with_name(f"{mp4_path.stem}_logo.mp4")
 
+    try:
+        _render_black_endcard(logo, tmp_card, width, height, project_dir=project_dir)
+    except Exception as exc:
+        print(f"[render_video] Warning: end-card render failed: {exc}")
+        return False
+
+    # Opaque fade-in of the black end-card completely covers any underlying placeholder/text
     fc = (
-        f"[1:v]scale={logo_w}:-1,format=rgba,"
-        f"fade=t=in:st={start_t:.2f}:d=0.45:alpha=1[lg];"
-        f"[0:v]drawbox=x=0:y=0:w=iw:h=ih:color=black@0.48:t=fill:enable='gte(t,{start_t:.2f})'[dim];"
-        f"[dim][lg]overlay=(W-w)/2:(H-h)/2:enable='gte(t,{start_t:.2f})'[vout]"
+        f"[1:v]format=rgba,fade=t=in:st={start_t:.2f}:d={fade_d:.2f}:alpha=1[card];"
+        f"[0:v][card]overlay=0:0:enable='gte(t,{start_t:.2f})'[vout]"
     )
     proc = subprocess.run(
         [
             "ffmpeg", "-y", "-loglevel", "error",
             "-i", str(mp4_path),
-            "-loop", "1", "-t", f"{dur + 0.5:.2f}", "-i", str(logo),
+            "-loop", "1", "-t", f"{dur + 0.5:.2f}", "-i", str(tmp_card),
             "-filter_complex", fc,
             "-map", "[vout]",
             "-map", "0:a?",
@@ -548,12 +652,13 @@ def apply_brand_logo_outro(
         capture_output=True,
         text=True,
     )
+    tmp_card.unlink(missing_ok=True)
     if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
         tmp_out.replace(mp4_path)
-        print(f"[render_video] Applied brand logo outro ({logo.name}) on last {outro_sec:.1f}s.")
+        print(f"[render_video] Applied clean black branded end-card ({logo.name}) on last {outro_len:.1f}s.")
         return True
     tmp_out.unlink(missing_ok=True)
-    print(f"[render_video] Warning: brand logo overlay failed: {proc.stderr[-300:]}")
+    print(f"[render_video] Warning: brand end-card overlay failed: {proc.stderr[-300:]}")
     return False
 
 

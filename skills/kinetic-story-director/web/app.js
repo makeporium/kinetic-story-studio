@@ -173,6 +173,10 @@ const el = {
   hfStatusPill: document.getElementById("hfStatusPill"),
   setHfToken: document.getElementById("setHfToken"),
   clearHfBtn: document.getElementById("clearHfBtn"),
+  youtubeStatusPill: document.getElementById("youtubeStatusPill"),
+  setYoutubeKey: document.getElementById("setYoutubeKey"),
+  clearYoutubeBtn: document.getElementById("clearYoutubeBtn"),
+  setYoutubeChannelId: document.getElementById("setYoutubeChannelId"),
   setDefaultProviderSeg: document.getElementById("setDefaultProviderSeg"),
   settingsFeedback: document.getElementById("settingsFeedback"),
 
@@ -734,10 +738,6 @@ async function generateVoiceoverFromText(text, opts = {}) {
 
   state.ttsGenerating = true;
   updateTtsStatusUI();
-  const vsSpeed = parseFloat(document.getElementById("vsSpeed")?.value || "1.0");
-  const vsStability = parseFloat(document.getElementById("vsStability")?.value || "0.42");
-  const vsSimilarity = parseFloat(document.getElementById("vsSimilarity")?.value || "0.78");
-  const vsStyle = parseFloat(document.getElementById("vsStyle")?.value || "0.32");
   try {
     const res = await fetch("/api/tts", {
       method: "POST",
@@ -746,13 +746,6 @@ async function generateVoiceoverFromText(text, opts = {}) {
         text: cleanText,
         provider,
         voice_id: voiceId,
-        voice_settings: {
-          speed: vsSpeed,
-          stability: vsStability,
-          similarity_boost: vsSimilarity,
-          style: vsStyle,
-          use_speaker_boost: true,
-        },
       }),
     });
     const data = await res.json();
@@ -989,6 +982,7 @@ function populateSettingsModal() {
   state.settingsClearEleven = false;
   state.settingsClearGemini = false;
   state.settingsClearHf = false;
+  state.settingsClearYoutube = false;
   state.settingsDefaultProvider = s.default_tts_provider || "elevenlabs";
 
   el.setElevenKey.value = "";
@@ -1030,6 +1024,17 @@ function populateSettingsModal() {
   el.hfStatusPill.textContent = s.hf_configured ? `Ready (${s.hf_source})` : "Not set";
   el.hfStatusPill.className = `status-pill ${s.hf_configured ? "ok" : ""}`;
 
+  if (el.setYoutubeKey) {
+    el.setYoutubeKey.value = "";
+    el.setYoutubeKey.type = "password";
+    el.setYoutubeKey.placeholder = s.youtube_configured
+      ? `Saved (${s.youtube_masked}) — leave blank to keep`
+      : "AIza… (free quota — enables 1-click stats sync)";
+    el.youtubeStatusPill.textContent = s.youtube_configured ? "Ready" : "Not set";
+    el.youtubeStatusPill.className = `status-pill ${s.youtube_configured ? "ok" : ""}`;
+    el.setYoutubeChannelId.value = s.youtube_channel_id || "";
+  }
+
   el.setDefaultProviderSeg.querySelectorAll(".seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.provider === state.settingsDefaultProvider);
   });
@@ -1059,10 +1064,13 @@ async function saveSettings() {
       clear_elevenlabs_key: state.settingsClearEleven,
       clear_gemini_key: state.settingsClearGemini,
       clear_hf_token: state.settingsClearHf,
+      clear_youtube_key: Boolean(state.settingsClearYoutube),
+      youtube_channel_id: el.setYoutubeChannelId ? el.setYoutubeChannelId.value.trim() : "",
     };
     if (el.setElevenKey.value.trim()) payload.elevenlabs_api_key = el.setElevenKey.value.trim();
     if (el.setGeminiKey.value.trim()) payload.gemini_api_key = el.setGeminiKey.value.trim();
     if (el.setHfToken.value.trim()) payload.hf_token = el.setHfToken.value.trim();
+    if (el.setYoutubeKey && el.setYoutubeKey.value.trim()) payload.youtube_api_key = el.setYoutubeKey.value.trim();
 
     const res = await fetch("/api/settings", {
       method: "POST",
@@ -1864,6 +1872,15 @@ async function init() {
     el.hfStatusPill.textContent = "Will clear";
     el.hfStatusPill.className = "status-pill";
   });
+  if (el.clearYoutubeBtn) {
+    el.clearYoutubeBtn.addEventListener("click", () => {
+      state.settingsClearYoutube = true;
+      el.setYoutubeKey.value = "";
+      el.setYoutubeKey.placeholder = "Key cleared (click Save Settings to apply)";
+      el.youtubeStatusPill.textContent = "Will clear";
+      el.youtubeStatusPill.className = "status-pill";
+    });
+  }
   el.setDefaultProviderSeg.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settingsDefaultProvider = btn.dataset.provider;
@@ -1886,19 +1903,5 @@ async function init() {
     if (e.target === el.lightbox) el.lightbox.hidden = true;
   });
 }
-
-// Live labels for Voice Settings sliders
-[
-  ["vsSpeed", "vsSpeedVal", (v) => `${parseFloat(v).toFixed(2)}x`],
-  ["vsStability", "vsStabilityVal", (v) => parseFloat(v).toFixed(2)],
-  ["vsSimilarity", "vsSimilarityVal", (v) => parseFloat(v).toFixed(2)],
-  ["vsStyle", "vsStyleVal", (v) => parseFloat(v).toFixed(2)],
-].forEach(([inputId, labelId, fmt]) => {
-  const inp = document.getElementById(inputId);
-  const lbl = document.getElementById(labelId);
-  if (inp && lbl) {
-    inp.addEventListener("input", () => { lbl.textContent = fmt(inp.value); });
-  }
-});
 
 init();

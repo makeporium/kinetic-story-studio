@@ -9,6 +9,7 @@ import base64
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -91,6 +92,8 @@ def load_studio_settings(settings_path: Path | None = None) -> dict[str, Any]:
         "pocket_tts_voice": DEFAULT_POCKET_TTS_VOICE,
         "kokoro_voice": DEFAULT_KOKORO_VOICE,
         "default_tts_provider": "elevenlabs",
+        "youtube_api_key": "",
+        "youtube_channel_id": "",
     }
     if path.is_file():
         try:
@@ -119,6 +122,7 @@ def save_studio_settings(updates: dict[str, Any], settings_path: Path | None = N
         "pocket_tts_voice",
         "kokoro_voice",
         "default_tts_provider",
+        "youtube_channel_id",
     ):
         if field in updates and isinstance(updates[field], str) and updates[field].strip():
             cur[field] = updates[field].strip()
@@ -140,6 +144,11 @@ def save_studio_settings(updates: dict[str, Any], settings_path: Path | None = N
         cur["hf_token"] = ""
     elif isinstance(updates.get("hf_token"), str) and updates["hf_token"].strip():
         cur["hf_token"] = updates["hf_token"].strip()
+
+    if updates.get("clear_youtube_key"):
+        cur["youtube_api_key"] = ""
+    elif isinstance(updates.get("youtube_api_key"), str) and updates["youtube_api_key"].strip():
+        cur["youtube_api_key"] = updates["youtube_api_key"].strip()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
@@ -194,6 +203,9 @@ def resolve_provider_api_key(
     elif provider in ("huggingface", "pockettts", "hf"):
         setting_key = settings.get("hf_token", "").strip()
         env_names = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+    elif provider in ("youtube", "yt"):
+        setting_key = settings.get("youtube_api_key", "").strip()
+        env_names = ("YOUTUBE_API_KEY", "YT_API_KEY")
     else:
         return None
 
@@ -549,6 +561,7 @@ def public_settings_summary(settings_path: Path | None = None) -> dict[str, Any]
     el_key = resolve_provider_api_key("elevenlabs", prefer_settings=True, settings_path=settings_path) or ""
     gm_key = resolve_provider_api_key("aistudio", prefer_settings=True, settings_path=settings_path) or ""
     hf_tok = resolve_provider_api_key("huggingface", prefer_settings=True, settings_path=settings_path) or ""
+    yt_key = resolve_provider_api_key("youtube", prefer_settings=True, settings_path=settings_path) or ""
     return {
         "elevenlabs_configured": bool(el_key),
         "elevenlabs_masked": _mask_secret(el_key),
@@ -569,6 +582,9 @@ def public_settings_summary(settings_path: Path | None = None) -> dict[str, Any]
         "kokoro_installed": kokoro_installed(),
         "kokoro_voice": s.get("kokoro_voice", DEFAULT_KOKORO_VOICE),
         "default_tts_provider": s["default_tts_provider"],
+        "youtube_configured": bool(yt_key),
+        "youtube_masked": _mask_secret(yt_key),
+        "youtube_channel_id": s.get("youtube_channel_id", ""),
     }
 
 
@@ -750,10 +766,9 @@ def synthesize_elevenlabs_text(
     cache_dir: Path,
     voice_id: str = DEFAULT_VOICE_ID,
     model_id: str = DEFAULT_MODEL_ID,
-    voice_settings: dict[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any], bool]:
     """Synthesize plain text via ElevenLabs `with-timestamps`, returning `(mp3_path, payload, cached)`."""
-    vs = voice_settings or {
+    vs = {
         "stability": 0.42,
         "similarity_boost": 0.78,
         "style": 0.32,
@@ -889,11 +904,10 @@ def synthesize_elevenlabs(project_dir: Path, beats_cfg: dict[str, Any], api_key:
     settings = load_studio_settings()
     voice_id = beats_cfg.get("voice_id") or settings["elevenlabs_voice_id"] or DEFAULT_VOICE_ID
     model_id = beats_cfg.get("model_id") or settings["elevenlabs_model_id"] or DEFAULT_MODEL_ID
-    voice_settings = beats_cfg.get("voice_settings")
 
     cache_dir = project_dir / ".cache"
     raw_mp3, payload, cached = synthesize_elevenlabs_text(
-        full_text, api_key, cache_dir, voice_id=voice_id, model_id=model_id, voice_settings=voice_settings
+        full_text, api_key, cache_dir, voice_id=voice_id, model_id=model_id
     )
     raw_wav = cache_dir / f"{raw_mp3.stem}.wav"
     subprocess.run(
@@ -1150,8 +1164,52 @@ def refine_word_onsets(words: list[dict[str, Any]], samples: np.ndarray, sr: int
     return refined
 
 
+_DEVA_MAP = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo", "ऋ": "ri",
+    "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऑ": "o", "अं": "an", "अः": "ah",
+    "ा": "a", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri",
+    "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "्": "",
+    "ं": "n", "ँ": "n", "ः": "h", "़": "",
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "f", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+    "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+    "०": "0", "१": "1", "२": "2", "३": "3", "४": "4", "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+}
+
+
+def _devanagari_to_latin(text: str) -> str:
+    if not any("\u0900" <= ch <= "\u097f" for ch in text):
+        return text
+    out: list[str] = []
+    for ch in text:
+        if ch in _DEVA_MAP:
+            out.append(_DEVA_MAP[ch])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _phonetic_match_key(token: str) -> str:
+    """Normalize both Latin Hinglish and Devanagari Hindi into a comparable phonetic key."""
+    s = _devanagari_to_latin(token).lower()
+    s = "".join(c for c in s if unicodedata.category(c)[0] in ("L", "N"))
+    # Collapse common Hinglish/Whisper spelling variants
+    for src, dst in (("aa", "a"), ("ee", "i"), ("oo", "u"), ("ph", "f"), ("w", "v"), ("z", "j"), ("kh", "k"), ("gh", "g"), ("th", "t"), ("dh", "d"), ("bh", "b"), ("sh", "s")):
+        s = s.replace(src, dst)
+    # Remove duplicate adjacent letters
+    collapsed = []
+    for c in s:
+        if not collapsed or collapsed[-1] != c:
+            collapsed.append(c)
+    return "".join(collapsed)
+
+
 def reconcile_words_with_script(asr_words: list[dict[str, Any]], beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Align ASR timings onto authoritative script tokens from beats.json to fix mishears/splits."""
+    """Align ASR timings onto authoritative script tokens (handles English + Hinglish/Devanagari)."""
     script_tokens: list[tuple[str, str]] = []
     for b in beats:
         for tok in re.split(r"\s+", b.get("narration", "").strip()):
@@ -1164,7 +1222,7 @@ def reconcile_words_with_script(asr_words: list[dict[str, Any]], beats: list[dic
     # Merge split "a" + ".m." / "p" + ".m." tokens emitted by Whisper before diffing
     merged_asr: list[dict[str, Any]] = []
     i = 0
-    norm = lambda s: "".join(c for c in s.lower() if unicodedata.category(c)[0] in ("L", "N", "M"))
+    norm = lambda s: "".join(c for c in _devanagari_to_latin(s).lower() if unicodedata.category(c)[0] in ("L", "N", "M"))
     num_map = {"0": "zero", "1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine", "10": "ten"}
     while i < len(asr_words):
         cur = dict(asr_words[i])
@@ -1178,8 +1236,8 @@ def reconcile_words_with_script(asr_words: list[dict[str, Any]], beats: list[dic
             continue
         merged_asr.append(cur)
 
-    asr_norm = [num_map.get(norm(w["word"]), norm(w["word"])) for w in merged_asr]
-    scr_norm = [num_map.get(norm(t[0]), norm(t[0])) for t in script_tokens]
+    asr_norm = [num_map.get(norm(w["word"]), _phonetic_match_key(w["word"])) for w in merged_asr]
+    scr_norm = [num_map.get(norm(t[0]), _phonetic_match_key(t[0])) for t in script_tokens]
 
     sm = difflib.SequenceMatcher(None, asr_norm, scr_norm, autojunk=False)
     aligned: list[dict[str, Any]] = []
@@ -1193,29 +1251,51 @@ def reconcile_words_with_script(asr_words: list[dict[str, Any]], beats: list[dic
                     "beat_id": script_tokens[sj][1],
                 })
         elif tag in ("replace", "insert"):
-            if i2 > i1:
-                span_start = merged_asr[i1]["start"]
-                span_end = merged_asr[i2 - 1]["end"]
+            n_scr = max(1, j2 - j1)
+            n_asr = i2 - i1
+            if n_asr > 0:
+                # Map script tokens directly onto the ACTUAL spoken Whisper word slots
+                # so pauses and speech cadence stay synced even when scripts/spellings differ.
+                for idx_off, k in enumerate(range(j1, j2)):
+                    tok, bid = script_tokens[k]
+                    a_start_f = (idx_off / n_scr) * n_asr
+                    a_end_f = ((idx_off + 1) / n_scr) * n_asr
+                    a0 = min(n_asr - 1, int(a_start_f))
+                    a1 = min(n_asr - 1, max(a0, int(math.ceil(a_end_f)) - 1))
+                    w_start = float(merged_asr[i1 + a0]["start"])
+                    w_end = float(merged_asr[i1 + a1]["end"])
+                    # Sub-divide cleanly if multiple script words share one ASR word
+                    if a0 == a1 and n_scr > n_asr:
+                        first_in_slot = int(math.floor((a0 / n_asr) * n_scr))
+                        last_in_slot = min(n_scr, int(math.floor(((a0 + 1) / n_asr) * n_scr)))
+                        slot_count = max(1, last_in_slot - first_in_slot)
+                        local_i = max(0, idx_off - first_in_slot)
+                        slot_dur = max(0.06 * slot_count, w_end - w_start)
+                        w_start = w_start + (local_i / slot_count) * slot_dur
+                        w_end = w_start + (slot_dur / slot_count) * 0.96
+                    aligned.append({
+                        "word": tok,
+                        "start": round(w_start, 4),
+                        "end": round(max(w_start + 0.04, w_end), 4),
+                        "beat_id": bid,
+                    })
             else:
                 prev_end = aligned[-1]["end"] if aligned else 0.0
                 next_st = merged_asr[i1]["start"] if i1 < len(merged_asr) else prev_end + 0.25
                 span_start, span_end = prev_end, max(prev_end + 0.08, next_st)
-
-            count = max(1, j2 - j1)
-            total_chars = max(1, sum(max(2, len(script_tokens[k][0])) for k in range(j1, j2)))
-            cur = span_start
-            span = max(0.08 * count, span_end - span_start)
-            for k in range(j1, j2):
-                tok, bid = script_tokens[k]
-                frac = max(2, len(tok)) / total_chars
-                dur = span * frac
-                aligned.append({
-                    "word": tok,
-                    "start": round(cur, 4),
-                    "end": round(cur + max(0.06, dur * 0.94), 4),
-                    "beat_id": bid,
-                })
-                cur += dur
+                total_chars = max(1, sum(max(2, len(script_tokens[k][0])) for k in range(j1, j2)))
+                cur = span_start
+                span = max(0.08 * n_scr, span_end - span_start)
+                for k in range(j1, j2):
+                    tok, bid = script_tokens[k]
+                    dur = span * (max(2, len(tok)) / total_chars)
+                    aligned.append({
+                        "word": tok,
+                        "start": round(cur, 4),
+                        "end": round(cur + max(0.04, dur * 0.94), 4),
+                        "beat_id": bid,
+                    })
+                    cur += dur
     return aligned
 
 
@@ -1361,7 +1441,8 @@ def main() -> None:
         )
 
     samples, sr = read_wav_mono(raw_wav)
-    if args.no_trim:
+    # Never chop/shift user-attached voiceover audio; preserve 1:1 original timing!
+    if args.no_trim or args.input_audio:
         trimmed, final_words = samples, words
     else:
         trimmed, final_words = trim_pauses(samples, sr, words, max_pause_ms=args.max_pause_ms)
