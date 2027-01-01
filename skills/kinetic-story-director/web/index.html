@@ -517,9 +517,15 @@
               </div>
             </div>
 
-            <div class="field-group">
-              <label for="avThumbHeadline">Headline (2–5 punchy words)</label>
-              <input type="text" id="avThumbHeadline" class="text-input" placeholder="e.g. NOODLES TO SMARTPHONES" maxlength="60" />
+            <div class="av-form-row-2">
+              <div class="field-group">
+                <label for="avThumbHeadline">Setup Line (White Impact)</label>
+                <input type="text" id="avThumbHeadline" class="text-input" placeholder="e.g. HOT DOG PRICE RAISED..." maxlength="60" />
+              </div>
+              <div class="field-group">
+                <label for="avThumbPunchline">Punchline (Yellow on Red Banner)</label>
+                <input type="text" id="avThumbPunchline" class="text-input" placeholder="e.g. CEO KO DHAMKI!" maxlength="40" />
+              </div>
             </div>
 
             <div class="field-group">
@@ -567,17 +573,17 @@
               <div class="field-group">
                 <label for="avThumbGrade">Photo Color Grade</label>
                 <select id="avThumbGrade">
+                  <option value="color" selected>Full Color (Vibrant)</option>
                   <option value="noir">Noir Brass Duotone</option>
                   <option value="bw">B&amp;W Archival</option>
-                  <option value="color">Full Color (Moody)</option>
                 </select>
               </div>
             </div>
 
             <div class="av-form-row-2">
               <div class="field-group">
-                <label for="avThumbScrim">Text Scrim Darkness <strong id="avThumbScrimVal">58%</strong></label>
-                <input type="range" id="avThumbScrim" min="0.2" max="0.9" step="0.04" value="0.58" />
+                <label for="avThumbScrim">Text Scrim Darkness <strong id="avThumbScrimVal">42%</strong></label>
+                <input type="range" id="avThumbScrim" min="0.15" max="0.85" step="0.04" value="0.42" />
               </div>
               <div class="field-group av-check-wrap">
                 <label class="av-checkbox-label">
@@ -588,7 +594,8 @@
               </div>
             </div>
 
-            <div class="av-cta-strip">
+            <div class="av-cta-strip" style="gap:8px;">
+              <button type="button" class="btn-secondary" id="avThumbAiSceneBtn" title="Requires Google AI Studio (Gemini) API key in API Settings">✨ Generate AI Scene</button>
               <button type="button" class="btn-primary" id="avThumbRenderBtn">Render 3 Thumbnails</button>
             </div>
 

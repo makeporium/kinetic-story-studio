@@ -36,12 +36,30 @@ BRAND_LOGO_PATH = (Path.home() / ".kinetic-studio" / "brand_logo.png").resolve()
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
+    "viral_doc": {
+        "id": "viral_doc",
+        "name": "Viral Documentary (High-CTR)",
+        "bg_top": "#1A120D",
+        "bg_bottom": "#070709",
+        "accent": "#C5A059",
+        "hot_red": "#D91C1C",
+        "hot_yellow": "#FFD400",
+        "accent_soft": "#4A1212",
+        "text": "#FFFFFF",
+        "muted": "#D4CBB8",
+        "badge_bg": "#181412",
+        "grid_color": (255, 212, 0, 14),
+        "font_kind": "impact",
+        "default_tag": "THE MARGIN FILES",
+    },
     "margin_files": {
         "id": "margin_files",
-        "name": "The Margin Files",
+        "name": "The Margin Files (Noir Brass)",
         "bg_top": "#12141A",
         "bg_bottom": "#08090C",
         "accent": "#C5A059",
+        "hot_red": "#D91C1C",
+        "hot_yellow": "#FFD400",
         "accent_soft": "#3D311A",
         "text": "#F2EDE4",
         "muted": "#A39C8E",
@@ -56,12 +74,14 @@ THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
         "bg_top": "#0E1726",
         "bg_bottom": "#070B12",
         "accent": "#F59E0B",
+        "hot_red": "#DC2626",
+        "hot_yellow": "#FACC15",
         "accent_soft": "#4A3007",
         "text": "#F8FAFC",
         "muted": "#94A3B8",
         "badge_bg": "#172338",
         "grid_color": (245, 158, 11, 20),
-        "font_kind": "sans",
+        "font_kind": "impact",
         "default_tag": "DOCUMENTARY",
     },
     "editorial_light": {
@@ -70,6 +90,8 @@ THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
         "bg_top": "#F4F1EA",
         "bg_bottom": "#E4DDD0",
         "accent": "#B91C1C",
+        "hot_red": "#B91C1C",
+        "hot_yellow": "#FACC15",
         "accent_soft": "#F3D3D3",
         "text": "#111318",
         "muted": "#525866",
@@ -84,12 +106,14 @@ THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
         "bg_top": "#0B1622",
         "bg_bottom": "#050A10",
         "accent": "#38BDF8",
+        "hot_red": "#EF4444",
+        "hot_yellow": "#38BDF8",
         "accent_soft": "#0D3A54",
         "text": "#E2E8F0",
         "muted": "#7C93AD",
         "badge_bg": "#102235",
         "grid_color": (56, 189, 248, 22),
-        "font_kind": "mono",
+        "font_kind": "impact",
         "default_tag": "EXPLAINER",
     },
 }
@@ -242,7 +266,9 @@ def _hex_rgb(val: str) -> tuple[int, int, int]:
 def _load_font(kind: str, size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     candidates: list[str]
-    if kind == "serif":
+    if kind == "impact":
+        candidates = ["impact.ttf", "bahnschrift.ttf", "arialbd.ttf", "segoeuib.ttf"]
+    elif kind == "serif":
         candidates = ["georgiab.ttf", "timesbd.ttf", "georgia.ttf"] if bold else ["georgia.ttf", "times.ttf"]
     elif kind == "mono":
         candidates = ["consolab.ttf", "consola.ttf"] if bold else ["consola.ttf"]
@@ -558,6 +584,290 @@ def _draw_accented_lines(
     return cur_y
 
 
+def _draw_stacked_brand_mark(canvas: Image.Image, x: int, y: int, width: int, brand_name: str = "THE MARGIN FILES", accent_rgb: tuple[int, int, int] = (197, 160, 89)) -> None:
+    """Compact stacked brand lockup (like THE / MARGIN / FILES) for top-left editorial placement."""
+    draw = ImageDraw.Draw(canvas)
+    words = [w.upper() for w in (brand_name or "THE MARGIN FILES").split() if w.strip()][:3]
+    if not words:
+        return
+    sz = max(20, int(width * 0.25))
+    font = _load_font("impact", sz, bold=True)
+    cur_y = y
+    for i, word in enumerate(words):
+        col = accent_rgb if (len(words) == 3 and i == 1) else (245, 240, 232)
+        draw.text((x + 2, cur_y + 2), word, font=font, fill=(0, 0, 0, 190))
+        draw.text((x, cur_y), word, font=font, fill=(*col, 255))
+        bb = draw.textbbox((0, 0), word, font=font)
+        cur_y += (bb[3] - bb[1]) + max(5, int(sz * 0.16))
+    draw.rectangle((x, cur_y + 3, x + int(width * 0.72), cur_y + 6), fill=(*accent_rgb, 245))
+
+
+def _draw_torn_paper_panel(canvas: Image.Image, split_y: int, w: int, h: int, seed: int = 17, angle_px: int = 0) -> None:
+    """Draw a jagged torn-paper black panel with bright fibrous rip edge from split_y to bottom."""
+    rng = random.Random(seed)
+    steps = 48
+    pts_top: list[tuple[int, int]] = []
+    for i in range(steps + 1):
+        px = int((i / steps) * w)
+        slope = int((i / steps - 0.5) * angle_px)
+        jag = rng.randint(-14, 14) + rng.randint(-6, 6)
+        pts_top.append((px, max(40, split_y + slope + jag)))
+
+    # Soft shadow above the tear
+    sh = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.polygon([(x, y - 10) for x, y in pts_top] + [(w, h), (0, h)], fill=(0, 0, 0, 160))
+    sh = sh.filter(ImageFilter.GaussianBlur(radius=14))
+    canvas.alpha_composite(sh)
+
+    # White/cream torn paper fiber rim
+    rim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(rim)
+    rd.polygon(pts_top + [(w, h), (0, h)], fill=(232, 226, 214, 240))
+    canvas.alpha_composite(rim)
+
+    # Pitch-black distressed paper body shifted down 7-11px
+    body_pts = [(x, y + rng.randint(6, 11)) for x, y in pts_top] + [(w, h), (0, h)]
+    body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(body)
+    bd.polygon(body_pts, fill=(9, 10, 13, 252))
+    # Subtle grain on the dark ripped paper
+    b_arr = np.asarray(body, dtype=np.float32)
+    mask = b_arr[..., 3] > 200
+    grng = np.random.default_rng(seed + 5)
+    gn = grng.normal(0.0, 6.5, size=(h, w))
+    for ch in range(3):
+        b_arr[..., ch] = np.where(mask, np.clip(b_arr[..., ch] + gn, 0, 255), b_arr[..., ch])
+    canvas.alpha_composite(Image.fromarray(b_arr.astype(np.uint8), mode="RGBA"))
+
+
+def _draw_kraft_stat_tag(
+    canvas: Image.Image,
+    stat_text: str,
+    center_xy: tuple[int, int],
+    target_w: int,
+    angle_deg: float = -7.0,
+    with_rays: bool = True,
+    red_rgb: tuple[int, int, int] = (217, 28, 28),
+    yellow_rgb: tuple[int, int, int] = (255, 212, 0),
+    seed: int = 33,
+) -> tuple[int, int, int, int]:
+    """Render a tilted cardboard kraft-paper stat sticker (e.g. $1.50) with double red underline + yellow burst rays."""
+    txt = (stat_text or "").strip().upper()[:14]
+    if not txt:
+        return (0, 0, 0, 0)
+
+    tw = max(180, target_w)
+    th = int(tw * 0.56)
+    pad_canvas = int(tw * 0.35)
+    cw, ch = tw + pad_canvas * 2, th + pad_canvas * 2
+    card = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+
+    # Kraft cardboard texture with subtle vignette
+    rng = np.random.default_rng(seed)
+    base_rgb = np.array([216, 186, 134], dtype=np.float32)
+    noise = rng.normal(0.0, 12.0, size=(th, tw, 1)).astype(np.float32)
+    speck = rng.uniform(0.88, 1.04, size=(th, tw, 1)).astype(np.float32)
+    yy = np.linspace(-1.0, 1.0, th, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, tw, dtype=np.float32)[None, :]
+    edge_dark = np.clip(1.0 - (xx * xx + yy * yy) * 0.14, 0.72, 1.0)[..., None]
+    k_arr = np.clip((base_rgb + noise) * speck * edge_dark, 0, 255).astype(np.uint8)
+    kraft = Image.fromarray(k_arr, mode="RGB").convert("RGBA")
+
+    # Slightly rough corners
+    mask = Image.new("L", (tw, th), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((2, 2, tw - 3, th - 3), radius=10, fill=255)
+    kraft.putalpha(mask)
+    card.alpha_composite(kraft, (pad_canvas, pad_canvas))
+
+    # Bold black stat text + double hand-drawn red underline
+    cd = ImageDraw.Draw(card)
+    font_sz = int(th * 0.62)
+    font = _load_font("impact", font_sz, bold=True)
+    while font_sz > 28:
+        bb = cd.textbbox((0, 0), txt, font=font)
+        if (bb[2] - bb[0]) <= tw * 0.84:
+            break
+        font_sz = int(font_sz * 0.9)
+        font = _load_font("impact", font_sz, bold=True)
+    bb = cd.textbbox((0, 0), txt, font=font)
+    tx = pad_canvas + (tw - (bb[2] - bb[0])) // 2 - bb[0]
+    ty = pad_canvas + int(th * 0.42) - (bb[3] - bb[1]) // 2 - bb[1]
+    cd.text((tx, ty), txt, font=font, fill=(18, 17, 15, 255))
+
+    ul_y1 = pad_canvas + int(th * 0.78)
+    ul_x0 = pad_canvas + int(tw * 0.12)
+    ul_x1 = pad_canvas + int(tw * 0.88)
+    cd.line([(ul_x0, ul_y1), (ul_x1, ul_y1 - 5)], fill=(*red_rgb, 245), width=max(5, int(th * 0.045)))
+    cd.line([(ul_x0 + 14, ul_y1 + 12), (ul_x1 - 12, ul_y1 + 7)], fill=(*red_rgb, 230), width=max(4, int(th * 0.032)))
+
+    # 3 bright yellow burst rays beside the right side
+    if with_rays:
+        rx = pad_canvas + tw + 16
+        ry = pad_canvas + int(th * 0.46)
+        rlen = int(tw * 0.22)
+        for deg in (-28, 2, 32):
+            rad = math.radians(deg)
+            x1 = rx + int(math.cos(rad) * rlen)
+            y1 = ry + int(math.sin(rad) * rlen)
+            cd.line([(rx, ry + int(math.sin(rad) * 18)), (x1, y1)], fill=(*yellow_rgb, 255), width=max(9, int(tw * 0.042)))
+
+    rotated = card.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    # Drop shadow
+    sh_alpha = rotated.getchannel("A").filter(ImageFilter.GaussianBlur(radius=14))
+    shadow = Image.new("RGBA", rotated.size, (0, 0, 0, 0))
+    shadow.paste((0, 0, 0, 175), mask=sh_alpha)
+
+    px = center_xy[0] - rotated.width // 2
+    py = center_xy[1] - rotated.height // 2
+    canvas.alpha_composite(shadow, (px + 8, py + 12))
+    canvas.alpha_composite(rotated, (px, py))
+    return (px, py, px + rotated.width, py + rotated.height)
+
+
+def _draw_curved_red_arrow(
+    canvas: Image.Image,
+    p0: tuple[int, int],
+    ctrl: tuple[int, int],
+    p2: tuple[int, int],
+    color: tuple[int, int, int] = (232, 24, 24),
+    width: int = 16,
+) -> None:
+    """Draw a bold hand-drawn curved arrow using a quadratic Bezier spline."""
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    pts: list[tuple[float, float]] = []
+    steps = 40
+    for i in range(steps + 1):
+        t = i / steps
+        x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * ctrl[0] + t ** 2 * p2[0]
+        y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * ctrl[1] + t ** 2 * p2[1]
+        pts.append((x, y))
+    draw.line(pts, fill=(*color, 255), width=width, joint="curve")
+
+    # Arrowhead aligned to end tangent
+    tx = p2[0] - pts[-4][0]
+    ty = p2[1] - pts[-4][1]
+    ang = math.atan2(ty, tx)
+    hlen = width * 2.9
+    wing = 0.56
+    p_left = (p2[0] - hlen * math.cos(ang - wing), p2[1] - hlen * math.sin(ang - wing))
+    p_right = (p2[0] - hlen * math.cos(ang + wing), p2[1] - hlen * math.sin(ang + wing))
+    draw.polygon([p2, p_left, p_right], fill=(*color, 255))
+
+    # Crisp dark drop shadow behind arrow for pop
+    sh_alpha = layer.getchannel("A").filter(ImageFilter.GaussianBlur(radius=6))
+    sh = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sh.paste((0, 0, 0, 165), mask=sh_alpha)
+    canvas.alpha_composite(sh, (4, 6))
+    canvas.alpha_composite(layer)
+
+
+def _draw_red_brush_banner(
+    canvas: Image.Image,
+    text: str,
+    center_xy: tuple[int, int],
+    max_width: int,
+    banner_rgb: tuple[int, int, int] = (214, 24, 24),
+    text_rgb: tuple[int, int, int] = (255, 212, 0),
+    angle_deg: float = -2.0,
+    seed: int = 91,
+) -> int:
+    """Render a distressed rough-edged red brush-stroke banner with bold yellow Impact punchline text."""
+    clean = (text or "").strip().upper()
+    if not clean:
+        return center_xy[1]
+    rng = random.Random(seed)
+    tmp_draw = ImageDraw.Draw(canvas)
+    font_sz = max(44, int(max_width * 0.145))
+    font = _load_font("impact", font_sz, bold=True)
+    while font_sz > 34:
+        bb = tmp_draw.textbbox((0, 0), clean, font=font)
+        if (bb[2] - bb[0]) <= max_width * 0.88:
+            break
+        font_sz = int(font_sz * 0.92)
+        font = _load_font("impact", font_sz, bold=True)
+
+    bb = tmp_draw.textbbox((0, 0), clean, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad_x, pad_y = int(font_sz * 0.36), int(font_sz * 0.22)
+    bw, bh = tw + pad_x * 2, th + pad_y * 2 + 16
+    layer = Image.new("RGBA", (bw + 40, bh + 40), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+
+    ox, oy = 20, 20
+    # Rough brush-edge polygon
+    pts: list[tuple[int, int]] = []
+    for i in range(24):
+        px = ox + int((i / 23) * bw)
+        pts.append((px, oy + rng.randint(-5, 6)))
+    for i in range(8):
+        py = oy + int((i / 7) * bh)
+        pts.append((ox + bw + rng.randint(-12, 12), py))
+    for i in range(23, -1, -1):
+        px = ox + int((i / 23) * bw)
+        pts.append((px, oy + bh + rng.randint(-6, 5)))
+    for i in range(7, -1, -1):
+        py = oy + int((i / 7) * bh)
+        pts.append((ox + rng.randint(-12, 12), py))
+    ld.polygon(pts, fill=(*banner_rgb, 250))
+
+    # Subtle yellow underline swipe along bottom
+    ld.line([(ox + 18, oy + bh - 8), (ox + bw - 22, oy + bh - 12)], fill=(*text_rgb, 220), width=max(5, int(font_sz * 0.06)))
+
+    tx = ox + pad_x - bb[0]
+    ty = oy + pad_y - bb[1]
+    # Thick dark stroke + hard drop shadow for instant mobile readability
+    ld.text((tx + 4, ty + 5), clean, font=font, fill=(0, 0, 0, 195), stroke_width=max(2, int(font_sz * 0.04)), stroke_fill=(0, 0, 0, 195))
+    ld.text((tx, ty), clean, font=font, fill=(*text_rgb, 255), stroke_width=max(1, int(font_sz * 0.02)), stroke_fill=(120, 12, 0, 190))
+
+    rot = layer.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    sh_alpha = rot.getchannel("A").filter(ImageFilter.GaussianBlur(radius=10))
+    sh = Image.new("RGBA", rot.size, (0, 0, 0, 0))
+    sh.paste((0, 0, 0, 180), mask=sh_alpha)
+    px = center_xy[0] - rot.width // 2
+    py = center_xy[1] - rot.height // 2
+    canvas.alpha_composite(sh, (px + 4, py + 8))
+    canvas.alpha_composite(rot, (px, py))
+    return py + rot.height
+
+
+def _split_headline_punch(headline: str, punchline: str = "") -> tuple[str, str]:
+    """Split a headline into a crisp white setup phrase + high-impact yellow/red punchline."""
+    h_clean = _no_em_dash((headline or "THE UNTOLD STORY").strip()).upper()
+    p_clean = _no_em_dash((punchline or "").strip()).upper()
+    if p_clean:
+        return h_clean, p_clean
+    words = h_clean.split()
+    if len(words) <= 2:
+        return (words[0] if words else ""), (words[1] if len(words) > 1 else "")
+    split_at = max(1, len(words) - 2 if len(words) >= 4 else len(words) - 1)
+    return " ".join(words[:split_at]), " ".join(words[split_at:])
+
+
+def _draw_outlined_text_lines(
+    draw: ImageDraw.ImageDraw,
+    lines: list[str],
+    x: int,
+    y: int,
+    font: Any,
+    lh: int,
+    fill_rgb: tuple[int, int, int],
+    center_w: int | None = None,
+) -> int:
+    cur_y = y
+    sw = max(2, int(font.size * 0.045))
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        lw = bb[2] - bb[0]
+        lx = ((center_w - lw) // 2 - bb[0]) if center_w is not None else (x - bb[0])
+        draw.text((lx + 4, cur_y + 6 - bb[1]), ln, font=font, fill=(0, 0, 0, 220), stroke_width=sw, stroke_fill=(0, 0, 0, 220))
+        draw.text((lx, cur_y - bb[1]), ln, font=font, fill=(*fill_rgb, 255), stroke_width=max(1, sw // 2), stroke_fill=(0, 0, 0, 200))
+        cur_y += lh
+    return cur_y
+
+
 def render_thumbnail_variants(
     *,
     headline: str,
@@ -565,219 +875,246 @@ def render_thumbnail_variants(
     badge: str = "",
     accent_word: str = "",
     stat_callout: str = "",
-    preset_id: str = "margin_files",
+    punchline: str = "",
+    preset_id: str = "viral_doc",
     aspect_ratio: str = "9:16",
     bg_path: Path | None = None,
     include_logo: bool = True,
-    photo_grade: str = "noir",
-    scrim_strength: float = 0.58,
+    photo_grade: str = "color",
+    scrim_strength: float = 0.42,
 ) -> list[dict[str, str]]:
     ensure_dirs()
-    preset = THUMBNAIL_PRESETS.get(preset_id) or THUMBNAIL_PRESETS["margin_files"]
+    preset = THUMBNAIL_PRESETS.get(preset_id) or THUMBNAIL_PRESETS["viral_doc"]
     ratio = "16:9" if aspect_ratio == "16:9" else "9:16"
     size = (1280, 720) if ratio == "16:9" else (1080, 1920)
     w, h = size
     is_vert = ratio == "9:16"
 
-    text_rgb = _hex_rgb(preset["text"])
     accent_rgb = _hex_rgb(preset["accent"])
-    muted_rgb = _hex_rgb(preset["muted"])
-    badge_bg_rgb = _hex_rgb(preset["badge_bg"])
-    fk = preset["font_kind"]
+    red_rgb = _hex_rgb(preset.get("hot_red", "#D91C1C"))
+    yellow_rgb = _hex_rgb(preset.get("hot_yellow", "#FFD400"))
 
     clean_headline = _no_em_dash((headline or "THE UNTOLD STORY").strip()).upper()
-    clean_sub = _no_em_dash((subline or "").strip())
+    clean_punch = _no_em_dash((punchline or "").strip()).upper()
+    clean_stat = _no_em_dash((stat_callout or "").strip()).upper()[:14]
     clean_badge = _no_em_dash((badge or preset["default_tag"]).strip()).upper()[:28]
-    clean_stat = _no_em_dash((stat_callout or "").strip()).upper()[:24]
 
-    if not accent_word:
-        tokens = [t for t in re.findall(r"[A-Za-z0-9₹$%]+", clean_headline) if len(t) >= 3]
-        accent_word = tokens[-1] if tokens else ""
+    setup_txt, punch_txt = _split_headline_punch(clean_headline, clean_punch)
+    has_photo = bool(bg_path and bg_path.is_file())
+    # Keep photos rich & vibrant by default in viral style (unless user explicitly picks bw/noir)
+    eff_grade = photo_grade if photo_grade in ("color", "bw", "noir") else "color"
 
     batch_id = uuid.uuid4().hex[:8]
     variants = [
-        ("hero", "A · Editorial Cover"),
-        ("dossier", "B · Dossier Frame"),
-        ("impact", "C · Bold Highlight"),
+        ("viral", "A · Viral Conflict"),
+        ("dossier", "B · Torn Dossier"),
+        ("impact", "C · High-CTR Poster"),
     ]
     out: list[dict[str, str]] = []
-    has_photo = bool(bg_path and bg_path.is_file())
 
     for v_idx, (v_key, v_label) in enumerate(variants):
-        pad_x = int(w * 0.08)
+        pad_x = int(w * 0.065)
         max_tw = w - pad_x * 2
 
-        if v_key == "hero":
-            # Full-bleed moody magazine cover
+        if v_key == "viral":
+            # Pic 2 signature viral composition:
+            # Vibrant hero photo upper zone + stacked brand mark + tilted kraft $1.50 tag + yellow burst rays
+            # + jagged torn-paper black divider + curved red arrow + giant white Impact setup + yellow-on-red brush punchline!
             canvas = _draw_bg_canvas(
                 size=size, preset=preset, bg_path=bg_path,
-                seed=11 + v_idx * 17, with_chart=True,
-                photo_grade=photo_grade, scrim_strength=scrim_strength,
+                seed=11 + v_idx * 17, with_chart=not has_photo,
+                photo_grade=eff_grade, scrim_strength=min(0.45, scrim_strength),
             )
-            draw = ImageDraw.Draw(canvas)
-            m = int(min(w, h) * 0.045)
-            _draw_corner_brackets(draw, (m, m, w - m, h - m), int(min(w, h) * 0.055), max(3, int(min(w, h) * 0.0045)), (*accent_rgb, 215))
+            # Warm punch boost on hero photo
+            if has_photo:
+                canvas = ImageEnhance.Contrast(canvas.convert("RGB")).enhance(1.12).convert("RGBA")
+                canvas = ImageEnhance.Color(canvas.convert("RGB")).enhance(1.15).convert("RGBA")
 
-            start_head = int(w * (0.116 if is_vert else 0.084))
-            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, int(max_tw * 0.96), 4 if is_vert else 3)
-            font_badge = _load_font("sans", int(w * (0.028 if is_vert else 0.019)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.036 if is_vert else 0.024)), bold=False)
-
-            lh = int(head_size * 1.16)
-            start_y = int(h * (0.50 if has_photo else 0.44) - (len(lines) * lh) / 2)
-
-            b_bb = draw.textbbox((0, 0), clean_badge, font=font_badge)
-            bh = (b_bb[3] - b_bb[1]) + 24
-            _draw_pill_text(
-                draw, clean_badge, font_badge, 0, start_y - bh - int(h * 0.035),
-                pad_x=24, pad_y=12,
-                fill_bg=(*badge_bg_rgb, 240), fill_fg=(*accent_rgb, 255),
-                outline=(*accent_rgb, 220), outline_w=2, radius=6, center_x_in=w,
-            )
-
-            end_y = _draw_accented_lines(
-                draw, lines, pad_x, start_y, font_head, lh,
-                text_rgb, accent_rgb, accent_word, center=True, canvas_w=w,
-            )
-            rw = int(w * 0.24)
-            ry = end_y + int(h * 0.028)
-            draw.rectangle(((w - rw) // 2, ry, (w + rw) // 2, ry + max(4, int(h * 0.004))), fill=(*accent_rgb, 255))
-
-            if clean_sub:
-                sub_lines = _wrap_text(draw, clean_sub, font_sub, int(max_tw * 0.88), max_lines=2)
-                sy = ry + int(h * 0.028)
-                for sl in sub_lines:
-                    sbb = draw.textbbox((0, 0), sl, font=font_sub)
-                    sx = (w - (sbb[2] - sbb[0])) // 2
-                    draw.text((sx + 2, sy + 2), sl, font=font_sub, fill=(0, 0, 0, 140))
-                    draw.text((sx, sy), sl, font=font_sub, fill=(*text_rgb, 220))
-                    sy += int(font_sub.size * 1.32)
-
-        elif v_key == "dossier":
-            # Investigative magazine split: framed archival photo plate + dark editorial headline bay
-            canvas = _draw_bg_canvas(
-                size=size, preset=preset, bg_path=None,
-                seed=29, with_chart=False,
-            )
-            draw = ImageDraw.Draw(canvas)
-            font_mono = _load_font("mono", int(w * (0.025 if is_vert else 0.016)), bold=True)
-            font_stat = _load_font("sans", int(w * (0.068 if is_vert else 0.048)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.033 if is_vert else 0.022)), bold=False)
+            if include_logo:
+                _draw_stacked_brand_mark(
+                    canvas,
+                    x=int(w * 0.055),
+                    y=int(h * (0.125 if is_vert else 0.055)),
+                    width=int(w * (0.20 if is_vert else 0.11)),
+                    brand_name="THE MARGIN FILES",
+                    accent_rgb=accent_rgb,
+                )
 
             if is_vert:
-                # Top archival photo window kept strictly inside YouTube's 2:3 Shorts-shelf safe zone
-                fw0, fy0 = pad_x, int(h * 0.135)
-                fw1, fy1 = w - pad_x, int(h * 0.505)
-                text_top = fy1 + int(h * 0.048)
-                text_x, text_w = pad_x, max_tw
-                start_head = int(w * 0.102)
+                split_y = int(h * 0.49)
+                # Crop photo specifically to the VISIBLE top region so the hero subject is never hidden below the tear!
+                canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=19, with_chart=not has_photo)
+                if has_photo and bg_path is not None:
+                    top_photo = _grade_photo(_crop_cover(Image.open(bg_path), w, split_y + 30), preset, grade=eff_grade)
+                    top_photo = ImageEnhance.Contrast(top_photo).enhance(1.10)
+                    top_photo = ImageEnhance.Color(top_photo).enhance(1.18)
+                    canvas.alpha_composite(top_photo.convert("RGBA"), (0, 0))
+                if include_logo:
+                    _draw_stacked_brand_mark(canvas, x=int(w * 0.055), y=int(h * 0.125), width=int(w * 0.20), brand_name="THE MARGIN FILES", accent_rgb=accent_rgb)
+                _draw_torn_paper_panel(canvas, split_y, w, h, seed=19, angle_px=-28)
+                draw = ImageDraw.Draw(canvas)
+
+                if clean_stat:
+                    tag_cx, tag_cy = int(w * 0.72), int(h * 0.24)
+                    tag_w = int(w * 0.34)
+                    _draw_kraft_stat_tag(
+                        canvas, clean_stat,
+                        center_xy=(tag_cx, tag_cy),
+                        target_w=tag_w, angle_deg=-7.0,
+                        with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb,
+                    )
+                    _draw_curved_red_arrow(
+                        canvas,
+                        p0=(int(w * 0.56), split_y + 10),
+                        ctrl=(int(w * 0.48), int(h * 0.40)),
+                        p2=(tag_cx - int(tag_w * 0.14), tag_cy + int(tag_w * 0.31)),
+                        color=(232, 24, 24), width=18,
+                    )
+
+                setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * 0.125), int(max_tw * 0.96), 2)
+                s_lh = int(s_sz * 1.12)
+                cur_y = split_y + int(h * 0.032)
+                end_s = _draw_outlined_text_lines(draw, s_lines, pad_x, cur_y, setup_font, s_lh, (255, 255, 255), center_w=w)
+                if punch_txt:
+                    _draw_red_brush_banner(
+                        canvas, punch_txt,
+                        center_xy=(w // 2, end_s + int(h * 0.068)),
+                        max_width=int(max_tw * 0.98),
+                        banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-1.8, seed=41,
+                    )
             else:
-                # Side-by-side documentary magazine split on 16:9
-                fw0, fy0 = int(w * 0.52), int(h * 0.12)
-                fw1, fy1 = w - int(w * 0.055), h - int(h * 0.14)
-                text_top = int(h * 0.24)
-                text_x, text_w = int(w * 0.065), int(w * 0.42)
-                start_head = int(w * 0.064)
+                # Widescreen 16:9 viral Pic 2 layout: hero photo framed cleanly in upper-left/top, torn black panel right-bottom!
+                split_y = int(h * 0.44)
+                canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=23, with_chart=not has_photo)
+                if has_photo and bg_path is not None:
+                    top_photo = _grade_photo(_crop_cover(Image.open(bg_path), w, split_y + 160), preset, grade=eff_grade)
+                    top_photo = ImageEnhance.Contrast(top_photo).enhance(1.10)
+                    top_photo = ImageEnhance.Color(top_photo).enhance(1.18)
+                    canvas.alpha_composite(top_photo.convert("RGBA"), (0, 0))
+                if include_logo:
+                    _draw_stacked_brand_mark(canvas, x=int(w * 0.04), y=int(h * 0.055), width=int(w * 0.11), brand_name="THE MARGIN FILES", accent_rgb=accent_rgb)
+                _draw_torn_paper_panel(canvas, split_y + 44, w, h, seed=23, angle_px=-70)
+                draw = ImageDraw.Draw(canvas)
 
-            # Top dossier header label
-            draw.text((fw0, fy0 - int(font_mono.size * 1.8)), f"ARCHIVE // {clean_badge}", font=font_mono, fill=(*accent_rgb, 240))
+                if clean_stat:
+                    tag_cx, tag_cy = int(w * 0.72), int(h * 0.21)
+                    tag_w = int(w * 0.22)
+                    _draw_kraft_stat_tag(
+                        canvas, clean_stat,
+                        center_xy=(tag_cx, tag_cy),
+                        target_w=tag_w, angle_deg=-6.5,
+                        with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb,
+                    )
+                    _draw_curved_red_arrow(
+                        canvas,
+                        p0=(int(w * 0.56), split_y + 38),
+                        ctrl=(int(w * 0.54), int(h * 0.36)),
+                        p2=(tag_cx - int(tag_w * 0.22), tag_cy + int(tag_w * 0.30)),
+                        color=(232, 24, 24), width=14,
+                    )
 
-            # Render framed photo or graphic plate inside window
+                text_x = int(w * 0.44)
+                text_w = w - text_x - int(w * 0.04)
+                setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * 0.068), text_w, 2)
+                s_lh = int(s_sz * 1.12)
+                end_s = _draw_outlined_text_lines(draw, s_lines, text_x, split_y + 46, setup_font, s_lh, (255, 255, 255), center_w=None)
+                if punch_txt:
+                    _draw_red_brush_banner(
+                        canvas, punch_txt,
+                        center_xy=(text_x + text_w // 2, end_s + int(h * 0.11)),
+                        max_width=text_w,
+                        banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.0, seed=47,
+                    )
+
+        elif v_key == "dossier":
+            # Dramatic archival plate with kraft stat stamp + torn divider + Impact punch headline
+            canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=31, with_chart=False)
+            draw = ImageDraw.Draw(canvas)
+            if is_vert:
+                fw0, fy0 = pad_x, int(h * 0.135)
+                fw1, fy1 = w - pad_x, int(h * 0.50)
+                text_top = fy1 + int(h * 0.05)
+                text_x, text_w = pad_x, max_tw
+            else:
+                fw0, fy0 = int(w * 0.05), int(h * 0.11)
+                fw1, fy1 = int(w * 0.52), h - int(h * 0.11)
+                text_top = int(h * 0.22)
+                text_x, text_w = int(w * 0.56), int(w * 0.40)
+
             win_w, win_h = max(100, fw1 - fw0), max(100, fy1 - fy0)
             if has_photo and bg_path is not None:
-                plate = _grade_photo(_crop_cover(Image.open(bg_path), win_w, win_h), preset, grade=photo_grade).convert("RGBA")
+                plate = _grade_photo(_crop_cover(Image.open(bg_path), win_w, win_h), preset, grade=eff_grade).convert("RGBA")
             else:
                 plate = _draw_bg_canvas((win_w, win_h), preset, bg_path=None, seed=99, with_chart=True)
             canvas.alpha_composite(plate, (fw0, fy0))
-            draw.rectangle((fw0, fy0, fw1, fy1), outline=(*accent_rgb, 225), width=3)
-            _draw_corner_brackets(draw, (fw0 - 12, fy0 - 12, fw1 + 12, fy1 + 12), 28, 4, (*accent_rgb, 240))
+            draw.rectangle((fw0, fy0, fw1, fy1), outline=(245, 240, 232, 235), width=6)
+            _draw_corner_brackets(draw, (fw0 - 12, fy0 - 12, fw1 + 12, fy1 + 12), 28, 4, (*yellow_rgb, 240))
 
-            # Stamp overlapping top-right corner of the archival frame
             if clean_stat:
-                sbb = draw.textbbox((0, 0), clean_stat, font=font_stat)
-                sw = (sbb[2] - sbb[0]) + 46
-                _draw_pill_text(
-                    draw, clean_stat, font_stat, fw1 - sw - 14, fy0 - int((sbb[3] - sbb[1]) * 0.42),
-                    pad_x=23, pad_y=12,
-                    fill_bg=(*accent_rgb, 255), fill_fg=(11, 13, 18, 255),
-                    radius=6,
+                _draw_kraft_stat_tag(
+                    canvas, clean_stat,
+                    center_xy=(fw1 - int(win_w * 0.16), fy0 + int(win_h * 0.04)),
+                    target_w=int(min(w, h) * 0.28), angle_deg=6.5,
+                    with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=61,
                 )
 
-            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, text_w, 4 if is_vert else 3)
-            lh = int(head_size * 1.15)
-            bar_w = max(8, int(w * 0.010))
-            draw.rectangle((text_x, text_top + 6, text_x + bar_w, text_top + len(lines) * lh - 6), fill=(*accent_rgb, 255))
-            end_y = _draw_accented_lines(
-                draw, lines, text_x + bar_w + 22, text_top, font_head, lh,
-                text_rgb, accent_rgb, accent_word, center=False, canvas_w=w,
-            )
-            if clean_sub:
-                sub_lines = _wrap_text(draw, clean_sub, font_sub, text_w - 20, max_lines=2)
-                sy = end_y + int(h * 0.028)
-                for sl in sub_lines:
-                    draw.text((text_x + bar_w + 22, sy), sl, font=font_sub, fill=(*muted_rgb, 255))
-                    sy += int(font_sub.size * 1.32)
+            if include_logo:
+                _draw_stacked_brand_mark(
+                    canvas,
+                    x=fw0 + 18,
+                    y=fy0 + 18,
+                    width=int(w * (0.16 if is_vert else 0.10)),
+                    brand_name="THE MARGIN FILES",
+                    accent_rgb=accent_rgb,
+                )
+
+            setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(text_w * 0.165), text_w, 2)
+            end_s = _draw_outlined_text_lines(draw, s_lines, text_x, text_top, setup_font, int(s_sz * 1.12), (255, 255, 255), center_w=(w if is_vert else None))
+            if punch_txt:
+                _draw_red_brush_banner(
+                    canvas, punch_txt,
+                    center_xy=((w // 2) if is_vert else (text_x + text_w // 2), end_s + int(h * (0.068 if is_vert else 0.11))),
+                    max_width=text_w,
+                    banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.0, seed=77,
+                )
 
         else:
-            # High-CTR Bold Highlight Poster: accent highlight block directly behind key word
+            # High-CTR Bold Impact Poster: zoomed dramatic visual + red marker swipe + giant yellow/white Impact text
             canvas = _draw_bg_canvas(
                 size=size, preset=preset, bg_path=bg_path,
-                seed=73, with_chart=True,
-                photo_grade="bw" if has_photo and photo_grade == "noir" else photo_grade,
-                scrim_strength=max(0.45, scrim_strength),
+                seed=73, with_chart=not has_photo,
+                photo_grade=eff_grade, scrim_strength=max(0.46, scrim_strength),
             )
-            draw = ImageDraw.Draw(canvas)
-            band_h = max(12, int(h * 0.014))
-            draw.rectangle((0, 0, w, band_h), fill=(*accent_rgb, 255))
-            draw.rectangle((0, h - band_h, w, h), fill=(*accent_rgb, 255))
-
-            font_badge = _load_font("sans", int(w * (0.028 if is_vert else 0.019)), bold=True)
-            font_stat = _load_font("mono", int(w * (0.044 if is_vert else 0.028)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.036 if is_vert else 0.024)), bold=True)
-
-            start_head = int(w * (0.114 if is_vert else 0.082))
-            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, "sans", start_head, int(max_tw * 0.94), 4 if is_vert else 3)
-            lh = int(head_size * 1.24)
-            start_y = int(h * (0.48 if is_vert else 0.45) - (len(lines) * lh) / 2)
-            # Keep headline + top badges strictly inside 2:3 Shorts safe band (13%–85%)
-            if is_vert:
-                start_y = max(int(h * 0.25), min(start_y, int(h * 0.50)))
-
-            y_top = start_y - int(h * 0.085)
-            _, _, bx1, _ = _draw_pill_text(
-                draw, clean_badge, font_badge, pad_x, y_top,
-                pad_x=22, pad_y=11,
-                fill_bg=(*accent_rgb, 255), fill_fg=(11, 13, 18, 255),
-                radius=4,
-            )
-            if clean_stat:
-                _draw_pill_text(
-                    draw, clean_stat, font_stat, bx1 + 16, y_top - 4,
-                    pad_x=20, pad_y=8,
-                    fill_bg=(14, 16, 22, 235), fill_fg=(*text_rgb, 255),
-                    outline=(*accent_rgb, 220), outline_w=2, radius=4,
+            if include_logo:
+                _draw_stacked_brand_mark(
+                    canvas,
+                    x=int(w * 0.055),
+                    y=int(h * (0.125 if is_vert else 0.055)),
+                    width=int(w * (0.18 if is_vert else 0.10)),
+                    brand_name="THE MARGIN FILES",
+                    accent_rgb=accent_rgb,
                 )
 
-            end_y = _draw_accented_lines(
-                draw, lines, pad_x, start_y, font_head, lh,
-                text_rgb, accent_rgb, accent_word, center=False, canvas_w=w,
-                highlight_block=True,
-            )
-            if clean_sub:
-                sub_lines = _wrap_text(draw, clean_sub, font_sub, max_tw, max_lines=2)
-                sy = end_y + int(h * 0.032)
-                for sl in sub_lines:
-                    draw.text((pad_x + 2, sy + 2), sl, font=font_sub, fill=(0, 0, 0, 150))
-                    draw.text((pad_x, sy), sl, font=font_sub, fill=(*text_rgb, 235))
-                    sy += int(font_sub.size * 1.32)
+            draw = ImageDraw.Draw(canvas)
+            if clean_stat:
+                _draw_kraft_stat_tag(
+                    canvas, clean_stat,
+                    center_xy=(int(w * (0.72 if is_vert else 0.80)), int(h * (0.24 if is_vert else 0.20))),
+                    target_w=int(min(w, h) * 0.29), angle_deg=-6.0,
+                    with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=83,
+                )
 
-        if include_logo:
-            lsize = int(min(w, h) * 0.115)
-            # YouTube's Shorts shelf crops ~10-11% off top/bottom of 9:16 covers (2:3 ratio).
-            # Keep logo inside the safe zone so TMF never gets sliced on the Shorts shelf!
-            logo_x = int(w * 0.065) if (v_key == "dossier" and not is_vert) else (w - lsize - int(w * 0.06))
-            bottom_pad = int(h * 0.125) if is_vert else int(h * 0.048)
-            _paste_brand_logo(canvas, logo_x, h - lsize - bottom_pad, lsize)
+            setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * (0.132 if is_vert else 0.088)), int(max_tw * 0.96), 2)
+            s_lh = int(s_sz * 1.12)
+            block_top = int(h * (0.46 if is_vert else 0.44))
+            end_s = _draw_outlined_text_lines(draw, s_lines, pad_x, block_top, setup_font, s_lh, (255, 255, 255), center_w=w)
+            if punch_txt:
+                _draw_red_brush_banner(
+                    canvas, punch_txt,
+                    center_xy=(w // 2, end_s + int(h * (0.072 if is_vert else 0.115))),
+                    max_width=int(max_tw * 0.96),
+                    banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.2, seed=89,
+                )
 
         fname = f"thumb_{batch_id}_{v_key}_{ratio.replace(':', 'x')}.png"
         fpath = THUMBS_DIR / fname
@@ -955,6 +1292,60 @@ def download_archival_image(url: str) -> dict[str, str]:
     return {"filename": fname, "url": f"/api/after-video/media/backgrounds/{fname}"}
 
 
+def generate_ai_scene_gemini(prompt: str, aspect_ratio: str, api_key: str) -> dict[str, str]:
+    """Optional: generate a photorealistic backdrop scene via Google AI Studio (Gemini/Imagen) when key is set."""
+    if not api_key:
+        raise ValueError("Add a Google AI Studio (Gemini) API key in API Settings to generate AI scenes directly, or copy the prompt into ChatGPT/Imagen/Flux and upload the image.")
+    ensure_dirs()
+    clean_prompt = _no_em_dash((prompt or "").strip())
+    if not clean_prompt:
+        raise ValueError("Run 'Generate Concept (AI)' or enter an image prompt first.")
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        raise ValueError(f"google-genai SDK unavailable: {exc}") from exc
+
+    client = genai.Client(api_key=api_key)
+    ratio = "16:9" if aspect_ratio == "16:9" else "9:16"
+    # Try Imagen 3/4 first, fall back to Gemini native image output
+    errors: list[str] = []
+    for model_name in ("imagen-3.0-generate-002", "imagen-4.0-fast-generate-001"):
+        try:
+            res = client.models.generate_images(
+                model=model_name,
+                prompt=clean_prompt,
+                config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio=ratio),
+            )
+            if res.generated_images:
+                img_bytes = res.generated_images[0].image.image_bytes
+                fname = f"ai_{uuid.uuid4().hex[:10]}.png"
+                out_p = BG_DIR / fname
+                out_p.write_bytes(img_bytes)
+                return {"filename": fname, "url": f"/api/after-video/media/backgrounds/{fname}", "model": model_name}
+        except Exception as exc:
+            errors.append(f"{model_name}: {str(exc)[:140]}")
+
+    try:
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash-image",
+            contents=f"Generate a single {ratio} photorealistic image with NO text, NO letters, NO watermarks: {clean_prompt}",
+            config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+        )
+        for cand in (resp.candidates or []):
+            for part in (getattr(cand.content, "parts", None) or []):
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    fname = f"ai_{uuid.uuid4().hex[:10]}.png"
+                    out_p = BG_DIR / fname
+                    out_p.write_bytes(inline.data)
+                    return {"filename": fname, "url": f"/api/after-video/media/backgrounds/{fname}", "model": "gemini-2.5-flash-image"}
+    except Exception as exc:
+        errors.append(f"gemini-2.5-flash-image: {str(exc)[:140]}")
+
+    raise ValueError("AI image generation failed (" + "; ".join(errors[-2:]) + "). Copy the prompt below into ChatGPT/Imagen/Flux and upload the result.")
+
+
 def save_background_image(filename: str, data: bytes) -> dict[str, str]:
     ensure_dirs()
     ext = Path(filename or "bg.png").suffix.lower()
@@ -993,30 +1384,33 @@ def extract_json_block(text: str) -> dict[str, Any]:
 
 def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio: str, style_name: str) -> str:
     return (
-        "You are a senior YouTube documentary thumbnail creative director (MagnatesMedia / Bloomberg Originals / Johnny Harris craft).\n"
-        "Analyze the video script and design a scroll-stopping, non-clickbait thumbnail concept.\n"
+        "You are a viral YouTube documentary thumbnail director (think bold high-CTR drama: vivid foreground product/object, "
+        "expressive human conflict/tension, tilted cardboard price/stat sticker, torn-paper divider, white Impact setup line, "
+        "and bright yellow punchline over a distressed red brush banner).\n"
         f"Channel: {channel_name or 'The Margin Files'}\n"
         f"Aspect ratio: {aspect_ratio}\n"
         f"Visual style preset: {style_name}\n\n"
         "Rules:\n"
-        "- headline: 2 to 4 words MAX, UPPERCASE, huge contrast/curiosity punch.\n"
-        "- subline: 4 to 7 crisp words adding NEW curiosity — DO NOT repeat stat_callout or headline words.\n"
-        "- accent_word: the SINGLE sharpest shock/entity word inside headline.\n"
-        "- photo_queries: 3 distinct, concrete 2-3 word English Wikipedia search terms (e.g. ['Samsung Town', 'Lee Byung-chull', 'Daegu Korea']) — avoid abstract nouns.\n"
-        "- image_prompt: single crisp photorealistic prompt (no text/letters/numbers/logos, clean negative space for typography).\n"
-        "- NEVER use em dashes or en dashes anywhere in any field. Use commas, periods, or simple hyphens only.\n\n"
+        "- headline: Short 2 to 4 word WHITE setup line (UPPERCASE), e.g. 'HOT DOG PRICE RAISED...' or 'COSTCO REFUSED TO RAISE'\n"
+        "- punchline: Short 2 to 3 word YELLOW-ON-RED payoff line (UPPERCASE), e.g. 'CEO THREATENED!' or '$1.50 FOREVER!'\n"
+        "- subline: Optional 4 to 7 word hook (DO NOT repeat stat_callout or headline).\n"
+        "- stat_callout: Sharpest single number/price/year from script (e.g. '$1.50' or '1938').\n"
+        "- photo_queries: 3 concrete Wikipedia photo searches prioritizing the ACTUAL PRODUCT/HERO OBJECT and PEOPLE (e.g. ['Costco hot dog', 'James Sinegal', 'Costco wholesale']) - NOT just a generic building parking lot.\n"
+        "- image_prompt: One dramatic, photorealistic, high-contrast scene prompt written like a viral business documentary thumbnail: expressive human tension/reaction + glossy close-up hero object in the foreground + deep dark blurred background + clean space for headline text (NO text, NO letters, NO watermarks in the image itself).\n"
+        "- NEVER use em dashes or en dashes anywhere in any field. Use commas, periods, or simple hyphens (-) only.\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema (no extra commentary):\n"
         "```json\n"
         "{\n"
-        '  "headline": "2 to 4 punchy words MAX (UPPERCASE)",\n'
-        '  "subline": "Short 4 to 7 word curiosity hook (do NOT repeat stat_callout)",\n'
-        '  "badge": "1 to 2 word editorial kicker (e.g. CASE STUDY, ORIGIN FILE)",\n'
-        '  "accent_word": "Single shock word from headline to highlight",\n'
-        '  "stat_callout": "Optional dramatic fact/year/number from script (e.g. 1938 or $10B) or empty string",\n'
-        '  "photo_query": "Best single 2-3 word English Wikipedia photo search term",\n'
-        '  "photo_queries": ["Term 1", "Term 2", "Term 3"],\n'
-        '  "visual_direction": "1-2 sentences describing composition and focal point",\n'
-        '  "image_prompt": "One concise photorealistic editorial prompt (no text overlays, no watermarks)"\n'
+        '  "headline": "2 to 4 word setup line (UPPERCASE)",\n'
+        '  "punchline": "2 to 3 word punchline for red brush banner (UPPERCASE)",\n'
+        '  "subline": "Short 4 to 7 word curiosity hook",\n'
+        '  "badge": "1 to 2 word kicker (e.g. CASE FILE, ORIGIN STORY)",\n'
+        '  "accent_word": "Single shock word",\n'
+        '  "stat_callout": "Single price/year/stat (e.g. $1.50 or 1938)",\n'
+        '  "photo_query": "Best hero-object or person Wikipedia search term",\n'
+        '  "photo_queries": ["Hero Object", "Founder / Person", "Company / Scene"],\n'
+        '  "visual_direction": "1-2 sentences describing the dramatic foreground/conflict composition",\n'
+        '  "image_prompt": "Detailed photorealistic viral-documentary scene prompt (no text, no logos, no watermarks)"\n'
         "}\n"
         "```\n\n"
         f"Script:\n{script.strip()[:6000]}"

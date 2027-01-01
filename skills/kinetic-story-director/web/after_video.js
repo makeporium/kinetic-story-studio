@@ -42,6 +42,7 @@ const avEl = {
   thumbPreset: document.getElementById("avThumbPreset"),
   thumbRatio: document.getElementById("avThumbRatio"),
   thumbHeadline: document.getElementById("avThumbHeadline"),
+  thumbPunchline: document.getElementById("avThumbPunchline"),
   thumbSubline: document.getElementById("avThumbSubline"),
   thumbBadge: document.getElementById("avThumbBadge"),
   thumbAccentWord: document.getElementById("avThumbAccentWord"),
@@ -61,6 +62,7 @@ const avEl = {
   thumbIncludeLogo: document.getElementById("avThumbIncludeLogo"),
   brandLogoNote: document.getElementById("avBrandLogoNote"),
   thumbAiBtn: document.getElementById("avThumbAiBtn"),
+  thumbAiSceneBtn: document.getElementById("avThumbAiSceneBtn"),
   thumbRenderBtn: document.getElementById("avThumbRenderBtn"),
   thumbPromptWrap: document.getElementById("avThumbPromptWrap"),
   thumbPromptText: document.getElementById("avThumbPromptText"),
@@ -345,6 +347,7 @@ async function generateThumbConcept() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed to generate concept");
     avEl.thumbHeadline.value = data.headline || "";
+    if (avEl.thumbPunchline) avEl.thumbPunchline.value = data.punchline || "";
     avEl.thumbSubline.value = data.subline || "";
     avEl.thumbBadge.value = data.badge || "";
     avEl.thumbAccentWord.value = data.accent_word || "";
@@ -392,6 +395,7 @@ async function renderThumbnails() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         headline,
+        punchline: avEl.thumbPunchline?.value.trim() || "",
         subline: avEl.thumbSubline.value.trim(),
         badge: avEl.thumbBadge.value.trim(),
         accent_word: avEl.thumbAccentWord.value.trim(),
@@ -400,8 +404,8 @@ async function renderThumbnails() {
         aspect_ratio: avEl.thumbRatio.value,
         bg_filename: avState.bgFilename,
         include_logo: avEl.thumbIncludeLogo.checked,
-        photo_grade: avEl.thumbGrade?.value || "noir",
-        scrim_strength: Number(avEl.thumbScrim?.value || 0.58),
+        photo_grade: avEl.thumbGrade?.value || "color",
+        scrim_strength: Number(avEl.thumbScrim?.value || 0.42),
         image_prompt: avState.currentImagePrompt,
         script: avEl.scriptInput.value.trim(),
       }),
@@ -489,6 +493,36 @@ async function selectArchivalPhoto(url, title, btnEl, reRender = false) {
     }
   } catch (err) {
     showStatus(`Photo download error: ${err.message}`, "error");
+  }
+}
+
+async function generateAiScene() {
+  const prompt = (avEl.thumbPromptText?.value || avState.currentImagePrompt || "").trim();
+  if (!prompt) {
+    showStatus("Click 'Generate Concept (AI)' first to create a scene prompt.", "warn", 4000);
+    return;
+  }
+  avEl.thumbAiSceneBtn.disabled = true;
+  avEl.thumbAiSceneBtn.textContent = "Generating scene…";
+  showStatus("Generating photorealistic scene via Google AI Studio (Gemini/Imagen)…", "info");
+  try {
+    const res = await fetch("/api/after-video/thumbnail-ai-scene", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, aspect_ratio: avEl.thumbRatio.value }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Scene generation failed");
+    avState.bgFilename = data.filename;
+    avEl.thumbBgLabel.textContent = `AI Scene (${data.model || "Gemini"})`;
+    avEl.thumbBgClearBtn.hidden = false;
+    await renderThumbnails();
+    showStatus(`AI scene generated (${data.model}) and composited into all 3 layouts!`, "ok", 5500);
+  } catch (err) {
+    showStatus(err.message, "warn", 8000);
+  } finally {
+    avEl.thumbAiSceneBtn.disabled = false;
+    avEl.thumbAiSceneBtn.textContent = "✨ Generate AI Scene";
   }
 }
 
@@ -1040,6 +1074,7 @@ function bindAfterVideo() {
   });
 
   avEl.thumbAiBtn?.addEventListener("click", generateThumbConcept);
+  avEl.thumbAiSceneBtn?.addEventListener("click", generateAiScene);
   avEl.thumbRenderBtn?.addEventListener("click", renderThumbnails);
   avEl.photoSearchBtn?.addEventListener("click", () => searchArchivalPhotos());
   avEl.photoQuery?.addEventListener("keydown", (e) => {

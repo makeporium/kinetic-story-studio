@@ -2840,6 +2840,24 @@ def _make_handler(manager: JobManager):
                 self._send_json(200, meta)
                 return
 
+            if path == "/api/after-video/thumbnail-ai-scene":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    gm_key = voice_sync.resolve_provider_api_key("aistudio", prefer_settings=True) or ""
+                    meta = after_video.generate_ai_scene_gemini(
+                        str(body.get("prompt") or ""),
+                        "16:9" if body.get("aspect_ratio") == "16:9" else "9:16",
+                        gm_key,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"AI scene error: {exc}"})
+                    return
+                self._send_json(200, meta)
+                return
+
             if path == "/api/after-video/thumbnail-bg":
                 raw_name = urllib.parse.unquote(self.headers.get("X-Filename", "backdrop.png"))
                 body = self.rfile.read(length)
@@ -2900,17 +2918,19 @@ def _make_handler(manager: JobManager):
                     badge = str(body.get("badge") or "").strip()
                     accent_word = str(body.get("accent_word") or "").strip()
                     stat_callout = str(body.get("stat_callout") or "").strip()
-                    preset_id = str(body.get("preset_id") or "margin_files")
+                    punchline = str(body.get("punchline") or "").strip()
+                    preset_id = str(body.get("preset_id") or "viral_doc")
                     aspect_ratio = "16:9" if body.get("aspect_ratio") == "16:9" else "9:16"
                     include_logo = bool(body.get("include_logo", True))
-                    photo_grade = str(body.get("photo_grade") or "noir")
-                    scrim_strength = float(body.get("scrim_strength") if body.get("scrim_strength") is not None else 0.58)
+                    photo_grade = str(body.get("photo_grade") or "color")
+                    scrim_strength = float(body.get("scrim_strength") if body.get("scrim_strength") is not None else 0.42)
                     files = after_video.render_thumbnail_variants(
                         headline=headline,
                         subline=subline,
                         badge=badge,
                         accent_word=accent_word,
                         stat_callout=stat_callout,
+                        punchline=punchline,
                         preset_id=preset_id,
                         aspect_ratio=aspect_ratio,
                         bg_path=bg_path,
