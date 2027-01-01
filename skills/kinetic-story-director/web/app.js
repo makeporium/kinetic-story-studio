@@ -21,6 +21,7 @@ const state = {
   audioDurationBrowser: 0,
   outputDir: "",
   videoFormat: "mp4",
+  videoNameAutoSource: null,
   rightPane: "split",
   chatMessages: [],
   chatBusy: false,
@@ -687,8 +688,51 @@ function renderAgents() {
   });
 }
 
+function suggestVideoNameFromAudio(filename) {
+  const base = String(filename || "").replace(/\.[^.]+$/, "").trim();
+  return safeFileStem(base);
+}
+
+function suggestVideoNameFromScript(text) {
+  const words = String(text || "")
+    .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2)
+    .slice(0, 5);
+  return safeFileStem(words.join("-").toLowerCase()).slice(0, 42);
+}
+
+function maybeAutoFillVideoName(source, rawValue) {
+  const curVal = el.videoNameInput.value.trim();
+  if (state.videoNameAutoSource === "manual" && curVal) return;
+
+  if (source === "audio") {
+    if (!curVal || state.videoNameAutoSource === "script" || state.videoNameAutoSource === "audio") {
+      const stem = suggestVideoNameFromAudio(rawValue);
+      if (stem) {
+        el.videoNameInput.value = stem;
+        state.videoNameAutoSource = "audio";
+      }
+    }
+  } else if (source === "script") {
+    if (!curVal || state.videoNameAutoSource === "script") {
+      const stem = suggestVideoNameFromScript(rawValue);
+      if (stem) {
+        el.videoNameInput.value = stem;
+        state.videoNameAutoSource = "script";
+      }
+    }
+  }
+  if (!el.videoFormatSelect.value) {
+    el.videoFormatSelect.value = "mp4";
+    state.videoFormat = "mp4";
+  }
+}
+
 async function handleAudioFile(file) {
   if (!file) return;
+  maybeAutoFillVideoName("audio", file.name);
   el.voiceMeta.textContent = "Uploading…";
   el.dropEmpty.hidden = true;
   el.dropFilled.hidden = false;
@@ -1684,7 +1728,10 @@ async function init() {
     }
   });
 
-  el.videoNameInput.addEventListener("input", validateAll);
+  el.videoNameInput.addEventListener("input", () => {
+    state.videoNameAutoSource = el.videoNameInput.value.trim() ? "manual" : null;
+    validateAll();
+  });
   el.videoFormatSelect.addEventListener("change", () => {
     state.videoFormat = el.videoFormatSelect.value;
     validateAll();
@@ -1752,6 +1799,7 @@ async function init() {
   });
 
   el.scriptInput.addEventListener("input", () => {
+    maybeAutoFillVideoName("script", el.scriptInput.value);
     validateAll();
     scheduleComprehensionPreview();
   });
