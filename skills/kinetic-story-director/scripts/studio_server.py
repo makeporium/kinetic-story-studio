@@ -2812,6 +2812,32 @@ def _make_handler(manager: JobManager):
                 self._send_json(200, meta)
                 return
 
+            if path == "/api/after-video/photo-search":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    photos = after_video.search_archival_images(str(body.get("query") or ""), limit=6)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Photo search failed: {exc}"})
+                    return
+                self._send_json(200, {"photos": photos})
+                return
+
+            if path == "/api/after-video/photo-download":
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    meta = after_video.download_archival_image(str(body.get("url") or ""))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Photo download failed: {exc}"})
+                    return
+                self._send_json(200, meta)
+                return
+
             if path == "/api/after-video/thumbnail-bg":
                 raw_name = urllib.parse.unquote(self.headers.get("X-Filename", "backdrop.png"))
                 body = self.rfile.read(length)
@@ -2875,6 +2901,8 @@ def _make_handler(manager: JobManager):
                     preset_id = str(body.get("preset_id") or "margin_files")
                     aspect_ratio = "16:9" if body.get("aspect_ratio") == "16:9" else "9:16"
                     include_logo = bool(body.get("include_logo", True))
+                    photo_grade = str(body.get("photo_grade") or "noir")
+                    scrim_strength = float(body.get("scrim_strength") if body.get("scrim_strength") is not None else 0.58)
                     files = after_video.render_thumbnail_variants(
                         headline=headline,
                         subline=subline,
@@ -2885,6 +2913,8 @@ def _make_handler(manager: JobManager):
                         aspect_ratio=aspect_ratio,
                         bg_path=bg_path,
                         include_logo=include_logo,
+                        photo_grade=photo_grade,
+                        scrim_strength=scrim_strength,
                     )
                     rec = after_video.save_thumbnail_record(
                         headline=headline,

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
@@ -275,12 +276,90 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, 
     return lines
 
 
+def _grade_photo(photo: Image.Image, preset: dict[str, Any], grade: str = "noir") -> Image.Image:
+    """Apply cinematic documentary color grading to a backdrop photo."""
+    img = photo.convert("RGB")
+    img = ImageEnhance.Contrast(img).enhance(1.18)
+    g = (grade or "noir").strip().lower()
+    if g == "color":
+        return ImageEnhance.Color(img).enhance(0.95)
+    if g == "bw":
+        gray = img.convert("L")
+        arr = np.asarray(gray, dtype=np.float32)
+        arr = np.clip((arr - 128.0) * 1.15 + 122.0, 0, 255)
+        return Image.fromarray(np.stack([arr, arr, arr], axis=-1).astype(np.uint8), mode="RGB")
+    # Default: moody duotone matching preset shadow & accent highlights
+    shadow = np.array(_hex_rgb(preset["bg_bottom"]), dtype=np.float32)
+    accent = np.array(_hex_rgb(preset["accent"]), dtype=np.float32)
+    mid_tint = shadow * 0.55 + accent * 0.45
+    hi_tint = np.array(_hex_rgb(preset["text"]), dtype=np.float32)
+    gray = np.asarray(img.convert("L"), dtype=np.float32) / 255.0
+    # Slight S-curve for rich shadows
+    gray = np.clip(gray * gray * (3.0 - 2.0 * gray), 0.0, 1.0)
+    out = np.zeros((*gray.shape, 3), dtype=np.float32)
+    low_m = gray <= 0.62
+    t_lo = np.clip(gray / 0.62, 0.0, 1.0)[..., None]
+    t_hi = np.clip((gray - 0.62) / 0.38, 0.0, 1.0)[..., None]
+    blended = np.where(
+        low_m[..., None],
+        shadow * (1.0 - t_lo) + mid_tint * t_lo,
+        mid_tint * (1.0 - t_hi) + hi_tint * t_hi,
+    )
+    # Blend 78% duotone + 22% desaturated original for natural realism
+    orig_arr = np.asarray(ImageEnhance.Color(img).enhance(0.35), dtype=np.float32)
+    out = np.clip(blended * 0.78 + orig_arr * 0.22, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
+
+
+def _crop_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    pw, ph = img.size
+    target_ratio = target_w / max(1, target_h)
+    src_ratio = pw / max(1, ph)
+    if src_ratio > target_ratio:
+        new_w = int(ph * target_ratio)
+        left = (pw - new_w) // 2
+        img = img.crop((left, 0, left + new_w, ph))
+    else:
+        new_h = int(pw / target_ratio)
+        top_y = max(0, int((ph - new_h) * 0.32))  # slightly favor upper-middle subjects/faces
+        img = img.crop((0, top_y, pw, top_y + new_h))
+    return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+def _apply_radial_vignette_and_grain(canvas: Image.Image, strength: float = 0.55, grain: float = 5.5, seed: int = 7) -> Image.Image:
+    """Analytical smooth radial vignette + subtle procedural film grain (eliminates gradient banding)."""
+    arr = np.asarray(canvas.convert("RGB"), dtype=np.float32)
+    h, w, _ = arr.shape
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    r2 = (xx * xx) * 0.9 + (yy * yy) * 0.85
+    vig = np.clip(1.0 - np.clip(r2 - 0.18, 0.0, 1.6) * strength * 0.65, 0.22, 1.0)[..., None]
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0.0, grain, size=(h, w, 1)).astype(np.float32)
+    out = np.clip(arr * vig + noise, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB").convert("RGBA")
+
+
+def _draw_corner_brackets(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], length: int, width: int, color: tuple[int, int, int, int]) -> None:
+    x0, y0, x1, y1 = box
+    draw.line([(x0, y0), (x0 + length, y0)], fill=color, width=width)
+    draw.line([(x0, y0), (x0, y0 + length)], fill=color, width=width)
+    draw.line([(x1 - length, y0), (x1, y0)], fill=color, width=width)
+    draw.line([(x1, y0), (x1, y0 + length)], fill=color, width=width)
+    draw.line([(x0, y1), (x0 + length, y1)], fill=color, width=width)
+    draw.line([(x0, y1 - length), (x0, y1)], fill=color, width=width)
+    draw.line([(x1 - length, y1), (x1, y1)], fill=color, width=width)
+    draw.line([(x1, y1 - length), (x1, y1)], fill=color, width=width)
+
+
 def _draw_bg_canvas(
     size: tuple[int, int],
     preset: dict[str, Any],
     bg_path: Path | None = None,
     seed: int = 7,
     with_chart: bool = True,
+    photo_grade: str = "noir",
+    scrim_strength: float = 0.60,
 ) -> Image.Image:
     w, h = size
     top = _hex_rgb(preset["bg_top"])
@@ -288,69 +367,55 @@ def _draw_bg_canvas(
     accent = _hex_rgb(preset["accent"])
     is_light = sum(top) > 450
 
-    # Vertical gradient
-    base = Image.new("RGBA", (w, h), (*bot, 255))
-    grad_draw = ImageDraw.Draw(base)
-    for y in range(h):
-        t = y / max(1, h - 1)
-        r = int(top[0] * (1 - t) + bot[0] * t)
-        g = int(top[1] * (1 - t) + bot[1] * t)
-        b = int(top[2] * (1 - t) + bot[2] * t)
-        grad_draw.line([(0, y), (w, y)], fill=(r, g, b, 255))
+    # Smooth vectorized vertical gradient (zero banding)
+    t_col = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+    grad = (np.array(top, dtype=np.float32) * (1.0 - t_col) + np.array(bot, dtype=np.float32) * t_col)
+    grad_full = np.repeat(grad, w, axis=1).astype(np.uint8)
+    base = Image.fromarray(grad_full, mode="RGB").convert("RGBA")
 
-    # Optional user photo backdrop
-    if bg_path and bg_path.is_file():
+    # Optional user / Wikimedia archival photo backdrop
+    has_photo = bool(bg_path and bg_path.is_file())
+    if has_photo and bg_path is not None:
         try:
-            photo = Image.open(bg_path).convert("RGB")
-            pw, ph = photo.size
-            target_ratio = w / h
-            src_ratio = pw / ph
-            if src_ratio > target_ratio:
-                new_w = int(ph * target_ratio)
-                left = (pw - new_w) // 2
-                photo = photo.crop((left, 0, left + new_w, ph))
-            else:
-                new_h = int(pw / target_ratio)
-                top_y = (ph - new_h) // 2
-                photo = photo.crop((0, top_y, pw, top_y + new_h))
-            photo = photo.resize((w, h), Image.Resampling.LANCZOS)
-            photo = ImageEnhance.Contrast(photo).enhance(1.12)
-            photo = ImageEnhance.Color(photo).enhance(0.72 if preset["id"] == "margin_files" else 0.92)
-            photo_rgba = photo.convert("RGBA")
-            base = Image.alpha_composite(base, photo_rgba)
+            photo = _crop_cover(Image.open(bg_path), w, h)
+            graded = _grade_photo(photo, preset, grade=photo_grade).convert("RGBA")
+            base = Image.alpha_composite(base, graded)
 
-            # Dark/light readability scrim
-            scrim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            sd = ImageDraw.Draw(scrim)
-            scrim_rgb = (244, 241, 234) if is_light else (8, 9, 13)
-            for y in range(h):
-                t = y / max(1, h - 1)
-                alpha = int(175 + 55 * math.sin(t * math.pi))
-                sd.line([(0, y), (w, y)], fill=(*scrim_rgb, min(230, alpha)))
-            base = Image.alpha_composite(base, scrim)
+            # Directional readability scrim (darker behind headline, clearer at top/edges)
+            scrim_rgb = (244, 241, 234) if is_light else (7, 8, 12)
+            s_clamped = max(0.18, min(0.92, float(scrim_strength)))
+            yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+            # Smooth bell curve strongest around middle-lower headline zone
+            profile = s_clamped * (0.58 + 0.56 * np.exp(-((yy - 0.54) / 0.42) ** 2))
+            alpha_col = np.clip(profile * 255.0, 0, 238).astype(np.uint8)
+            scrim_arr = np.empty((h, w, 4), dtype=np.uint8)
+            scrim_arr[..., 0], scrim_arr[..., 1], scrim_arr[..., 2] = scrim_rgb
+            scrim_arr[..., 3] = np.repeat(alpha_col, w, axis=1)
+            base = Image.alpha_composite(base, Image.fromarray(scrim_arr, mode="RGBA"))
         except Exception:
-            pass
+            has_photo = False
 
-    # Subtle spotlight glow
+    # Soft accent spotlight glow
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    cx, cy = int(w * 0.52), int(h * 0.42)
-    rad = int(max(w, h) * 0.46)
-    gd.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(*accent, 22 if not is_light else 18))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(40, int(w * 0.08))))
+    cx, cy = int(w * 0.50), int(h * 0.40)
+    rad = int(max(w, h) * 0.44)
+    gd.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(*accent, 28 if not is_light else 18))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(50, int(w * 0.10))))
     base = Image.alpha_composite(base, glow)
 
-    # Subtle architectural grid
+    # Subtle architectural grid + optional financial trend line
     grid = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     grd = ImageDraw.Draw(grid)
-    step = max(72, int(min(w, h) * 0.09))
-    gc = preset["grid_color"]
+    step = max(72, int(min(w, h) * 0.095))
+    gc_alpha = max(8, preset["grid_color"][3] - (6 if has_photo else 0))
+    gc = (*preset["grid_color"][:3], gc_alpha)
     for x in range(0, w, step):
         grd.line([(x, 0), (x, h)], fill=gc, width=1)
     for y in range(0, h, step):
         grd.line([(0, y), (w, y)], fill=gc, width=1)
 
-    if with_chart:
+    if with_chart and not has_photo:
         rng = random.Random(seed)
         pts = []
         y_base = h * 0.78
@@ -358,41 +423,15 @@ def _draw_bg_canvas(
             px = int((i / 8) * w)
             py = int(y_base - (i * h * 0.032) + rng.randint(-int(h * 0.028), int(h * 0.028)))
             pts.append((px, py))
-        poly = pts + [(w, h), (0, h)]
-        grd.polygon(poly, fill=(*accent, 14))
-        grd.line(pts, fill=(*accent, 88), width=max(2, int(min(w, h) * 0.004)))
+        grd.polygon(pts + [(w, h), (0, h)], fill=(*accent, 18))
+        grd.line(pts, fill=(*accent, 96), width=max(2, int(min(w, h) * 0.004)))
         for px, py in pts[1:-1]:
             r = max(4, int(min(w, h) * 0.007))
-            grd.ellipse((px - r, py - r, px + r, py + r), fill=(*accent, 120))
+            grd.ellipse((px - r, py - r, px + r, py + r), fill=(*accent, 145))
 
     base = Image.alpha_composite(base, grid)
-
-    # Subtle vignette border
-    vig = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vig)
     if not is_light:
-        for i in range(12):
-            pad = int(i * min(w, h) * 0.014)
-            alpha = int(68 - i * 5)
-            if alpha > 0:
-                vd.rectangle((pad, pad, w - pad, h - pad), outline=(0, 0, 0, alpha), width=max(10, int(min(w, h) * 0.025)))
-        vig = vig.filter(ImageFilter.GaussianBlur(radius=max(32, int(min(w, h) * 0.055))))
-        base = Image.alpha_composite(base, vig)
-
-    # Corner editorial brackets
-    br = ImageDraw.Draw(base)
-    m = int(min(w, h) * 0.045)
-    blen = int(min(w, h) * 0.055)
-    bw = max(3, int(min(w, h) * 0.0045))
-    bc = (*accent, 210)
-    br.line([(m, m), (m + blen, m)], fill=bc, width=bw)
-    br.line([(m, m), (m, m + blen)], fill=bc, width=bw)
-    br.line([(w - m - blen, m), (w - m, m)], fill=bc, width=bw)
-    br.line([(w - m, m), (w - m, m + blen)], fill=bc, width=bw)
-    br.line([(m, h - m), (m + blen, h - m)], fill=bc, width=bw)
-    br.line([(m, h - m - blen), (m, h - m)], fill=bc, width=bw)
-    br.line([(w - m - blen, h - m), (w - m, h - m)], fill=bc, width=bw)
-    br.line([(w - m, h - m - blen), (w - m, h - m)], fill=bc, width=bw)
+        base = _apply_radial_vignette_and_grain(base, strength=0.62 if has_photo else 0.48, grain=5.0, seed=seed)
     return base
 
 
@@ -465,6 +504,7 @@ def _draw_accented_lines(
     accent_word: str = "",
     center: bool = False,
     canvas_w: int = 1080,
+    highlight_block: bool = False,
 ) -> int:
     acc_norm = re.sub(r"[^a-z0-9]", "", (accent_word or "").lower())
     cur_y = y
@@ -474,13 +514,25 @@ def _draw_accented_lines(
         cur_x = (canvas_w - line_w) // 2 if center else x
         words = line.split(" ")
         for idx, word in enumerate(words):
-            token = word + (" " if idx < len(words) - 1 else "")
+            space_w = draw.textbbox((0, 0), " ", font=font)[2] if idx < len(words) - 1 else 0
+            w_bb = draw.textbbox((0, 0), word, font=font)
+            ww = w_bb[2] - w_bb[0]
             w_norm = re.sub(r"[^a-z0-9]", "", word.lower())
-            color = accent_rgb if (acc_norm and w_norm == acc_norm) else text_rgb
-            # Crisp shadow for legibility
-            draw.text((cur_x + 3, cur_y + 4), token, font=font, fill=(0, 0, 0, 120))
-            draw.text((cur_x, cur_y), token, font=font, fill=(*color, 255))
-            cur_x += draw.textbbox((0, 0), token, font=font)[2]
+            is_acc = bool(acc_norm and w_norm == acc_norm)
+            if is_acc and highlight_block:
+                pad_x = max(10, int(font.size * 0.14))
+                pad_y = max(6, int(font.size * 0.10))
+                draw.rounded_rectangle(
+                    (cur_x - pad_x, cur_y + w_bb[1] - pad_y, cur_x + ww + pad_x, cur_y + w_bb[3] + pad_y),
+                    radius=8,
+                    fill=(*accent_rgb, 255),
+                )
+                draw.text((cur_x, cur_y), word, font=font, fill=(10, 12, 16, 255))
+            else:
+                color = accent_rgb if is_acc else text_rgb
+                draw.text((cur_x + 4, cur_y + 5), word, font=font, fill=(0, 0, 0, 145))
+                draw.text((cur_x, cur_y), word, font=font, fill=(*color, 255))
+            cur_x += w_bb[2] + space_w
         cur_y += line_height
     return cur_y
 
@@ -496,6 +548,8 @@ def render_thumbnail_variants(
     aspect_ratio: str = "9:16",
     bg_path: Path | None = None,
     include_logo: bool = True,
+    photo_grade: str = "noir",
+    scrim_strength: float = 0.58,
 ) -> list[dict[str, str]]:
     ensure_dirs()
     preset = THUMBNAIL_PRESETS.get(preset_id) or THUMBNAIL_PRESETS["margin_files"]
@@ -521,53 +575,50 @@ def render_thumbnail_variants(
 
     batch_id = uuid.uuid4().hex[:8]
     variants = [
-        ("hero", "A · Editorial Hero"),
-        ("split", "B · Stat Callout"),
-        ("minimal", "C · Minimal Poster"),
+        ("hero", "A · Editorial Cover"),
+        ("dossier", "B · Dossier Frame"),
+        ("impact", "C · Bold Highlight"),
     ]
     out: list[dict[str, str]] = []
+    has_photo = bool(bg_path and bg_path.is_file())
 
     for v_idx, (v_key, v_label) in enumerate(variants):
-        canvas = _draw_bg_canvas(
-            size=size,
-            preset=preset,
-            bg_path=bg_path,
-            seed=11 + v_idx * 17,
-            with_chart=(v_key != "minimal"),
-        )
-        draw = ImageDraw.Draw(canvas)
-        pad_x = int(w * 0.085)
+        pad_x = int(w * 0.08)
         max_tw = w - pad_x * 2
 
         if v_key == "hero":
-            # Centered dramatic magazine cover layout
-            start_head = int(w * (0.112 if is_vert else 0.082))
+            # Full-bleed moody magazine cover
+            canvas = _draw_bg_canvas(
+                size=size, preset=preset, bg_path=bg_path,
+                seed=11 + v_idx * 17, with_chart=True,
+                photo_grade=photo_grade, scrim_strength=scrim_strength,
+            )
+            draw = ImageDraw.Draw(canvas)
+            m = int(min(w, h) * 0.045)
+            _draw_corner_brackets(draw, (m, m, w - m, h - m), int(min(w, h) * 0.055), max(3, int(min(w, h) * 0.0045)), (*accent_rgb, 215))
+
+            start_head = int(w * (0.116 if is_vert else 0.084))
             font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, int(max_tw * 0.96), 4 if is_vert else 3)
             font_badge = _load_font("sans", int(w * (0.028 if is_vert else 0.019)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.036 if is_vert else 0.025)), bold=False)
+            font_sub = _load_font("sans", int(w * (0.036 if is_vert else 0.024)), bold=False)
 
             lh = int(head_size * 1.16)
-            block_h = len(lines) * lh
-            start_y = int(h * 0.44 - block_h / 2)
+            start_y = int(h * (0.50 if has_photo else 0.44) - (len(lines) * lh) / 2)
 
-            # Badge pill (centered cleanly via bbox top offset)
             b_bb = draw.textbbox((0, 0), clean_badge, font=font_badge)
             bh = (b_bb[3] - b_bb[1]) + 24
-            by = start_y - bh - int(h * 0.035)
             _draw_pill_text(
-                draw, clean_badge, font_badge, 0, by,
+                draw, clean_badge, font_badge, 0, start_y - bh - int(h * 0.035),
                 pad_x=24, pad_y=12,
-                fill_bg=(*badge_bg_rgb, 235), fill_fg=(*accent_rgb, 255),
-                outline=(*accent_rgb, 210), outline_w=2, radius=6, center_x_in=w,
+                fill_bg=(*badge_bg_rgb, 240), fill_fg=(*accent_rgb, 255),
+                outline=(*accent_rgb, 220), outline_w=2, radius=6, center_x_in=w,
             )
 
             end_y = _draw_accented_lines(
                 draw, lines, pad_x, start_y, font_head, lh,
                 text_rgb, accent_rgb, accent_word, center=True, canvas_w=w,
             )
-
-            # Brass rule divider
-            rw = int(w * 0.22)
+            rw = int(w * 0.24)
             ry = end_y + int(h * 0.028)
             draw.rectangle(((w - rw) // 2, ry, (w + rw) // 2, ry + max(4, int(h * 0.004))), fill=(*accent_rgb, 255))
 
@@ -576,84 +627,131 @@ def render_thumbnail_variants(
                 sy = ry + int(h * 0.028)
                 for sl in sub_lines:
                     sbb = draw.textbbox((0, 0), sl, font=font_sub)
-                    draw.text(((w - (sbb[2] - sbb[0])) // 2, sy), sl, font=font_sub, fill=(*muted_rgb, 255))
+                    sx = (w - (sbb[2] - sbb[0])) // 2
+                    draw.text((sx + 2, sy + 2), sl, font=font_sub, fill=(0, 0, 0, 140))
+                    draw.text((sx, sy), sl, font=font_sub, fill=(*text_rgb, 220))
                     sy += int(font_sub.size * 1.32)
 
-        elif v_key == "split":
-            # Left-aligned headline + strong top stat/callout card
-            bar_w = max(8, int(w * 0.011))
-            text_area_w = max_tw - bar_w - 30
-            start_head = int(w * (0.102 if is_vert else 0.072))
-            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, text_area_w, 4 if is_vert else 3)
-            font_badge = _load_font("mono", int(w * (0.028 if is_vert else 0.018)), bold=True)
-            font_stat = _load_font("sans", int(w * (0.074 if is_vert else 0.054)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.034 if is_vert else 0.024)), bold=False)
+        elif v_key == "dossier":
+            # Investigative magazine split: framed archival photo plate + dark editorial headline bay
+            canvas = _draw_bg_canvas(
+                size=size, preset=preset, bg_path=None,
+                seed=29, with_chart=False,
+            )
+            draw = ImageDraw.Draw(canvas)
+            font_mono = _load_font("mono", int(w * (0.025 if is_vert else 0.016)), bold=True)
+            font_stat = _load_font("sans", int(w * (0.068 if is_vert else 0.048)), bold=True)
+            font_sub = _load_font("sans", int(w * (0.033 if is_vert else 0.022)), bold=False)
 
-            y_cursor = int(h * (0.21 if is_vert else 0.16))
+            if is_vert:
+                # Top archival photo window
+                fw0, fy0 = pad_x, int(h * 0.105)
+                fw1, fy1 = w - pad_x, int(h * 0.505)
+                text_top = fy1 + int(h * 0.055)
+                text_x, text_w = pad_x, max_tw
+                start_head = int(w * 0.106)
+            else:
+                # Side-by-side documentary magazine split on 16:9
+                fw0, fy0 = int(w * 0.52), int(h * 0.12)
+                fw1, fy1 = w - int(w * 0.055), h - int(h * 0.14)
+                text_top = int(h * 0.24)
+                text_x, text_w = int(w * 0.065), int(w * 0.42)
+                start_head = int(w * 0.064)
 
-            draw.text((pad_x, y_cursor), f"// {clean_badge}", font=font_badge, fill=(*accent_rgb, 255))
-            y_cursor += int(font_badge.size * 2.1)
+            # Top dossier header label
+            draw.text((fw0, fy0 - int(font_mono.size * 1.8)), f"ARCHIVE // {clean_badge}", font=font_mono, fill=(*accent_rgb, 240))
 
+            # Render framed photo or graphic plate inside window
+            win_w, win_h = max(100, fw1 - fw0), max(100, fy1 - fy0)
+            if has_photo and bg_path is not None:
+                plate = _grade_photo(_crop_cover(Image.open(bg_path), win_w, win_h), preset, grade=photo_grade).convert("RGBA")
+            else:
+                plate = _draw_bg_canvas((win_w, win_h), preset, bg_path=None, seed=99, with_chart=True)
+            canvas.alpha_composite(plate, (fw0, fy0))
+            draw.rectangle((fw0, fy0, fw1, fy1), outline=(*accent_rgb, 225), width=3)
+            _draw_corner_brackets(draw, (fw0 - 12, fy0 - 12, fw1 + 12, fy1 + 12), 28, 4, (*accent_rgb, 240))
+
+            # Stamp overlapping top-right corner of the archival frame
             if clean_stat:
-                _, _, _, box_bottom = _draw_pill_text(
-                    draw, clean_stat, font_stat, pad_x, y_cursor,
-                    pad_x=30, pad_y=18,
-                    fill_bg=(*accent_rgb, 245), fill_fg=(12, 14, 18, 255),
-                    radius=10,
+                sbb = draw.textbbox((0, 0), clean_stat, font=font_stat)
+                sw = (sbb[2] - sbb[0]) + 46
+                _draw_pill_text(
+                    draw, clean_stat, font_stat, fw1 - sw - 14, fy0 - int((sbb[3] - sbb[1]) * 0.42),
+                    pad_x=23, pad_y=12,
+                    fill_bg=(*accent_rgb, 255), fill_fg=(11, 13, 18, 255),
+                    radius=6,
                 )
-                y_cursor = box_bottom + int(h * 0.045)
 
-            lh = int(head_size * 1.16)
-            draw.rectangle((pad_x, y_cursor + 6, pad_x + bar_w, y_cursor + len(lines) * lh - 6), fill=(*accent_rgb, 255))
+            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, text_w, 4 if is_vert else 3)
+            lh = int(head_size * 1.15)
+            bar_w = max(8, int(w * 0.010))
+            draw.rectangle((text_x, text_top + 6, text_x + bar_w, text_top + len(lines) * lh - 6), fill=(*accent_rgb, 255))
             end_y = _draw_accented_lines(
-                draw, lines, pad_x + bar_w + 26, y_cursor, font_head, lh,
+                draw, lines, text_x + bar_w + 22, text_top, font_head, lh,
                 text_rgb, accent_rgb, accent_word, center=False, canvas_w=w,
             )
-
             if clean_sub:
-                sub_lines = _wrap_text(draw, clean_sub, font_sub, text_area_w, max_lines=2)
-                sy = end_y + int(h * 0.03)
+                sub_lines = _wrap_text(draw, clean_sub, font_sub, text_w - 20, max_lines=2)
+                sy = end_y + int(h * 0.028)
                 for sl in sub_lines:
-                    draw.text((pad_x + bar_w + 26, sy), sl, font=font_sub, fill=(*muted_rgb, 255))
+                    draw.text((text_x + bar_w + 22, sy), sl, font=font_sub, fill=(*muted_rgb, 255))
                     sy += int(font_sub.size * 1.32)
 
         else:
-            # Minimal editorial poster with thick accent top & bottom bands
-            band_h = max(10, int(h * 0.012))
+            # High-CTR Bold Highlight Poster: accent highlight block directly behind key word
+            canvas = _draw_bg_canvas(
+                size=size, preset=preset, bg_path=bg_path,
+                seed=73, with_chart=True,
+                photo_grade="bw" if has_photo and photo_grade == "noir" else photo_grade,
+                scrim_strength=max(0.45, scrim_strength),
+            )
+            draw = ImageDraw.Draw(canvas)
+            band_h = max(12, int(h * 0.014))
             draw.rectangle((0, 0, w, band_h), fill=(*accent_rgb, 255))
             draw.rectangle((0, h - band_h, w, h), fill=(*accent_rgb, 255))
 
-            start_head = int(w * (0.098 if is_vert else 0.074))
-            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, fk, start_head, int(max_tw * 0.92), 4 if is_vert else 3)
-            font_badge = _load_font("sans", int(w * (0.026 if is_vert else 0.017)), bold=True)
-            font_sub = _load_font("sans", int(w * (0.034 if is_vert else 0.024)), bold=False)
+            font_badge = _load_font("sans", int(w * (0.028 if is_vert else 0.019)), bold=True)
+            font_stat = _load_font("mono", int(w * (0.044 if is_vert else 0.028)), bold=True)
+            font_sub = _load_font("sans", int(w * (0.036 if is_vert else 0.024)), bold=True)
 
-            lh = int(head_size * 1.18)
-            start_y = int(h * 0.48 - (len(lines) * lh) / 2)
+            start_head = int(w * (0.114 if is_vert else 0.082))
+            font_head, lines, head_size = _fit_headline_font(draw, clean_headline, "sans", start_head, int(max_tw * 0.94), 4 if is_vert else 3)
+            lh = int(head_size * 1.24)
+            start_y = int(h * (0.48 if is_vert else 0.45) - (len(lines) * lh) / 2)
 
-            # Frame lines above and below headline
-            rule_y1 = start_y - int(h * 0.05)
-            draw.line([(pad_x, rule_y1), (w - pad_x, rule_y1)], fill=(*accent_rgb, 150), width=2)
-            draw.text((pad_x, rule_y1 - int(font_badge.size * 1.65)), clean_badge, font=font_badge, fill=(*accent_rgb, 255))
+            y_top = start_y - int(h * 0.085)
+            _, _, bx1, _ = _draw_pill_text(
+                draw, clean_badge, font_badge, pad_x, y_top,
+                pad_x=22, pad_y=11,
+                fill_bg=(*accent_rgb, 255), fill_fg=(11, 13, 18, 255),
+                radius=4,
+            )
+            if clean_stat:
+                _draw_pill_text(
+                    draw, clean_stat, font_stat, bx1 + 16, y_top - 4,
+                    pad_x=20, pad_y=8,
+                    fill_bg=(14, 16, 22, 235), fill_fg=(*text_rgb, 255),
+                    outline=(*accent_rgb, 220), outline_w=2, radius=4,
+                )
 
             end_y = _draw_accented_lines(
                 draw, lines, pad_x, start_y, font_head, lh,
-                text_rgb, accent_rgb, accent_word, center=True, canvas_w=w,
+                text_rgb, accent_rgb, accent_word, center=False, canvas_w=w,
+                highlight_block=True,
             )
-
-            rule_y2 = end_y + int(h * 0.035)
-            draw.line([(pad_x, rule_y2), (w - pad_x, rule_y2)], fill=(*accent_rgb, 150), width=2)
             if clean_sub:
-                sub_lines = _wrap_text(draw, clean_sub, font_sub, int(max_tw * 0.88), max_lines=2)
-                sy = rule_y2 + int(h * 0.03)
+                sub_lines = _wrap_text(draw, clean_sub, font_sub, max_tw, max_lines=2)
+                sy = end_y + int(h * 0.032)
                 for sl in sub_lines:
-                    sbb = draw.textbbox((0, 0), sl, font=font_sub)
-                    draw.text(((w - (sbb[2] - sbb[0])) // 2, sy), sl, font=font_sub, fill=(*muted_rgb, 255))
+                    draw.text((pad_x + 2, sy + 2), sl, font=font_sub, fill=(0, 0, 0, 150))
+                    draw.text((pad_x, sy), sl, font=font_sub, fill=(*text_rgb, 235))
                     sy += int(font_sub.size * 1.32)
 
         if include_logo:
-            lsize = int(min(w, h) * 0.11)
-            _paste_brand_logo(canvas, w - lsize - int(w * 0.06), h - lsize - int(h * 0.045), lsize)
+            lsize = int(min(w, h) * 0.115)
+            # Keep bottom-left logo placement on 16:9 dossier so it never grazes the framed photo edge
+            logo_x = int(w * 0.065) if (v_key == "dossier" and not is_vert) else (w - lsize - int(w * 0.06))
+            _paste_brand_logo(canvas, logo_x, h - lsize - int(h * 0.048), lsize)
 
         fname = f"thumb_{batch_id}_{v_key}_{ratio.replace(':', 'x')}.png"
         fpath = THUMBS_DIR / fname
@@ -716,6 +814,79 @@ def save_thumbnail_record(
     }
 
 
+def search_archival_images(query: str, limit: int = 6) -> list[dict[str, str]]:
+    """Search free licensed archival/editorial photos via Wikipedia API (zero API key required)."""
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("Enter a search term (e.g. 'Samsung headquarters' or 'Lee Byung-chull').")
+    headers = {"User-Agent": "OmniAnimateStudio/1.0 (local documentary thumbnail studio)"}
+    resp = requests.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": q,
+            "gsrlimit": max(6, min(14, limit * 2)),
+            "prop": "pageimages|info",
+            "piprop": "thumbnail|original",
+            "pithumbsize": 1200,
+            "inprop": "url",
+            "format": "json",
+        },
+        headers=headers,
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        raise ValueError(f"Wikipedia image search error {resp.status_code}")
+    pages = ((resp.json() or {}).get("query") or {}).get("pages") or {}
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for page in sorted(pages.values(), key=lambda x: x.get("index", 999)):
+        thumb = (page.get("thumbnail") or {}).get("source") or ""
+        orig = (page.get("original") or {}).get("source") or ""
+        if not thumb or thumb.lower().endswith(".svg") or orig.lower().endswith(".svg"):
+            continue
+        if thumb in seen:
+            continue
+        seen.add(thumb)
+        results.append({
+            "title": str(page.get("title") or "Untitled"),
+            "thumb_url": thumb,
+            "image_url": thumb,
+            "source_url": str(page.get("fullurl") or ""),
+            "license": "Wikimedia / Wikipedia (verify attribution)",
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def download_archival_image(url: str) -> dict[str, str]:
+    """Download a selected Wikimedia/Wikipedia image locally for thumbnail compositing."""
+    ensure_dirs()
+    clean = (url or "").strip()
+    if not clean.startswith("https://") or not any(
+        host in clean for host in ("upload.wikimedia.org", "thumb.wikimedia.org", "wikipedia.org")
+    ):
+        raise ValueError("Only Wikimedia/Wikipedia HTTPS image URLs are allowed for auto-download.")
+    headers = {"User-Agent": "OmniAnimateStudio/1.0 (local documentary thumbnail studio)"}
+    resp = requests.get(clean, headers=headers, timeout=20)
+    if resp.status_code != 200 or not resp.content:
+        raise ValueError(f"Could not download image (HTTP {resp.status_code}).")
+    if len(resp.content) > 20 * 1024 * 1024:
+        raise ValueError("Image file is too large (>20 MB).")
+    ext = Path(clean.split("?")[0]).suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        ext = ".jpg"
+    fname = f"arch_{uuid.uuid4().hex[:10]}{ext}"
+    out_path = BG_DIR / fname
+    out_path.write_bytes(resp.content)
+    # Verify readable image
+    with Image.open(out_path) as im:
+        im.verify()
+    return {"filename": fname, "url": f"/api/after-video/media/backgrounds/{fname}"}
+
+
 def save_background_image(filename: str, data: bytes) -> dict[str, str]:
     ensure_dirs()
     ext = Path(filename or "bg.png").suffix.lower()
@@ -767,6 +938,7 @@ def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio:
         '  "badge": "1 to 3 word editorial kicker (e.g. CASE STUDY, UNTOLD STORY)",\n'
         '  "accent_word": "Single key word from headline to highlight",\n'
         '  "stat_callout": "Optional dramatic fact/year/number from the script (e.g. 1938 or $10B) or empty string",\n'
+        '  "photo_query": "2 to 3 English words to search Wikipedia/Wikimedia for a real archival photo (e.g. Samsung headquarters, Amul dairy, Nokia 3310)",\n'
         '  "visual_direction": "1-2 sentences describing composition and visual focal point",\n'
         '  "image_prompt": "Detailed photorealistic editorial prompt (no text overlays) for generating a backdrop photo if desired"\n'
         "}\n"
@@ -775,36 +947,100 @@ def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio:
     )
 
 
+BANNED_HASHTAGS = {
+    "shorts", "short", "ytshorts", "youtubeshorts", "viral", "viralshorts",
+    "trending", "fyp", "foryou", "foryoupage", "explore", "reels", "subscribe",
+    "hinglish", "hindi", "english", "video", "youtube", "facts",
+}
+
+
 def build_seo_prompt(script: str, channel_name: str, language: str, format_type: str) -> str:
-    fmt_label = "YouTube Short (9:16 vertical, under 60-90s)" if format_type == "short" else "YouTube Long-form Video (16:9)"
+    fmt_label = "YouTube Short (9:16 vertical, <= 180s)" if format_type == "short" else "YouTube Long-form Video (16:9)"
+    lang_clean = (language or "Hinglish").strip()
+    script_rule = (
+        "STRICT SCRIPT RULE: Output Roman-script Hinglish / English ONLY. "
+        "NEVER mix Devanagari characters (like हुई, कि, है) into Roman sentences."
+        if lang_clean.lower() == "hinglish"
+        else f"STRICT SCRIPT RULE: Write consistently in {lang_clean} without randomly switching writing scripts."
+    )
     return (
-        "You are a YouTube SEO & packaging strategist. "
-        "Generate a complete, upload-ready YouTube Studio metadata pack strictly grounded in the script. "
-        "Do NOT invent statistics, dates, or claims that aren't in the script. Avoid clickbait or keyword stuffing.\n"
+        "You are a senior YouTube packaging & growth strategist (following Paddy Galloway / modern YouTube Studio best practices).\n"
+        "Generate an industry-ready, upload-ready YouTube metadata pack strictly grounded in the script. "
+        "NEVER invent statistics, dates, or claims missing from the script. Avoid clickbait and spam.\n\n"
         f"Channel: {channel_name or 'The Margin Files'}\n"
-        f"Primary language: {language or 'Hinglish'}\n"
+        f"Primary language: {lang_clean}\n"
         f"Format: {fmt_label}\n\n"
+        "CRITICAL MODERN YOUTUBE RULES:\n"
+        "1. NO JUNK HASHTAGS: NEVER use #Shorts, #YTShorts, #viral, #trending, #fyp, #Hinglish, #Hindi, #English, or #explore. "
+        "YouTube auto-classifies vertical videos as Shorts — generic hashtags dilute entity targeting and waste top clickable slots. "
+        "Give EXACTLY 3 to 4 laser-targeted entity/niche hashtags (e.g. #Samsung #BusinessCaseStudy #TheMarginFiles).\n"
+        "2. FRONT-LOAD TITLES: Place the primary brand/topic keyword in the FIRST 35 characters of every title so mobile viewers see it before truncation. "
+        "Target 42–60 chars max per title. Prefer bilingual/English-anchored searchable framing when the audience searches in English (e.g. 'Samsung Used to Sell Noodles?! (1938)').\n"
+        "3. ABOVE-THE-FOLD DESCRIPTION: Do NOT just paste the opening sentence of the script word-for-word. "
+        "Lines 1–2 (first ~140 chars) must combine the primary keyword + key entities + a sharp curiosity summary.\n"
+        "4. TAG BUDGET: Fill 380–480 characters (out of 500 max) with real searchable phrases, founder/brand names, transliteration variants, and niche queries (e.g. 'how samsung started', 'samsung business story', 'brand origin documentary').\n"
+        "5. PINNED COMMENT: Give a sharp insight or binary/3-choice question naming real next companies/topics (beats generic 'did you know?').\n"
+        "6. PLAYLIST: Name an editorial series playlist (e.g. 'Company Origin Stories'), not generic clickbait.\n"
+        f"7. {script_rule}\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema:\n"
         "```json\n"
         "{\n"
-        '  "titles": ["Option 1", "Option 2", "Option 3", "Option 4", "Option 5"],\n'
-        '  "recommended_title": "Best title from the list (under 70 chars)",\n'
-        '  "recommended_reason": "1 sentence explaining why it wins",\n'
-        '  "description": "Complete YouTube description with strong 2-line hook, brief summary, follow CTA, and hashtags at the bottom",\n'
-        '  "hashtags": ["#Shorts", "#tag2", "#tag3", "#tag4", "#tag5"],\n'
-        '  "tags": ["comma-friendly keyword 1", "keyword 2", "keyword 3"],\n'
-        '  "pinned_comment": "Natural question tied to the story to spark comments",\n'
-        '  "category": "Exact YouTube category (e.g. Education, Business, Entertainment, Science & Technology)",\n'
-        '  "language": "Recommended video language setting",\n'
-        '  "playlist_suggestion": "Short playlist name",\n'
+        '  "primary_keyword": "Main entity/search phrase (2-4 words)",\n'
+        '  "secondary_entities": ["Entity 1", "Entity 2", "Year or product"],\n'
+        '  "title_options": [\n'
+        '    {"title": "Option 1 (42-60 chars, keyword front-loaded)", "angle": "Shock Contrast"},\n'
+        '    {"title": "Option 2", "angle": "Search / How-To"},\n'
+        '    {"title": "Option 3", "angle": "Curiosity Gap"},\n'
+        '    {"title": "Option 4", "angle": "Number / Year Hook"},\n'
+        '    {"title": "Option 5", "angle": "Bilingual Hook"}\n'
+        "  ],\n"
+        '  "titles": ["same 5 titles as strings"],\n'
+        '  "recommended_title": "Best title from title_options (keyword in first 35 chars)",\n'
+        '  "recommended_reason": "1 sharp sentence on CTR + search intent",\n'
+        '  "description": "Search-optimized first 2 lines, concise bullet takeaways strictly from script, subtle follow CTA, and ONLY the 3-4 niche hashtags at the very end",\n'
+        '  "hashtags": ["#EntityTag", "#NicheTag", "#ChannelTag"],\n'
+        '  "tags": ["high-intent query 1", "query 2", "... aim for ~380-480 chars total"],\n'
+        '  "pinned_comment": "Sharp insight + 2-3 choice question for viewers",\n'
+        '  "category": "Exact YouTube category (e.g. Education, News & Politics, Science & Technology)",\n'
+        '  "language": "Hindi (closest YouTube Studio option for Hinglish) or English",\n'
+        '  "playlist_suggestion": "Editorial series name",\n'
         '  "made_for_kids": false,\n'
-        '  "altered_content_note": "Brief honest guidance on whether to check Yes or No for altered/synthetic content",\n'
-        '  "best_upload_time_ist": "Suggested IST upload window with brief reason",\n'
-        '  "cover_text": "2 to 4 word thumbnail/cover hook text"\n'
+        '  "altered_content_note": "Honest Yes/No guidance for YouTube Studio altered/synthetic content checkbox",\n'
+        '  "best_upload_time_ist": "Suggested IST upload window + audience reasoning",\n'
+        '  "cover_text": "2 to 4 word thumbnail/cover hook complementing (not repeating) the title",\n'
+        '  "hook_note": "1-sentence packaging check on whether the first spoken line pairs cleanly with the title"\n'
         "}\n"
         "```\n\n"
         f"Script:\n{script.strip()[:8000]}"
     )
+
+
+def _compute_seo_audit(pack: dict[str, Any], language: str, removed_junk_tags: list[str]) -> dict[str, Any]:
+    rec_title = str(pack.get("recommended_title") or "").strip()
+    primary_kw = str(pack.get("primary_keyword") or "").strip().lower()
+    desc = str(pack.get("description") or "").strip()
+    hashtags = pack.get("hashtags") or []
+    tags_len = int(pack.get("tags_char_count") or 0)
+
+    # Check whether primary keyword token appears in the first 35 chars of the title
+    kw_tokens = [t for t in re.findall(r"[a-z0-9]+", primary_kw) if len(t) >= 3]
+    head_35 = rec_title[:35].lower()
+    frontloaded = any(t in head_35 for t in kw_tokens) if kw_tokens else True
+
+    # Check for leaked Devanagari inside Roman Hinglish
+    leaked_deva = False
+    if (language or "").lower() == "hinglish":
+        leaked_deva = bool(re.search(r"[\u0900-\u097f]", f"{rec_title} {desc} {pack.get('pinned_comment', '')}"))
+
+    checks = [
+        {"label": "Title length (38–62 chars)", "ok": 35 <= len(rec_title) <= 65, "detail": f"{len(rec_title)} chars"},
+        {"label": "Keyword in first 35 chars", "ok": frontloaded, "detail": primary_kw or "—"},
+        {"label": "Zero spam hashtags (#Shorts/#viral)", "ok": len(removed_junk_tags) == 0 and 2 <= len(hashtags) <= 5, "detail": f"{len(hashtags)} focused tags" + (f" (removed {', '.join(removed_junk_tags)})" if removed_junk_tags else "")},
+        {"label": "Consistent writing script", "ok": not leaked_deva, "detail": "Clean Roman Hinglish" if not leaked_deva else "Found stray Devanagari chars"},
+        {"label": "Tag budget utilized", "ok": tags_len >= 280, "detail": f"{tags_len}/500 chars"},
+    ]
+    score = int(round(sum(1 for c in checks if c["ok"]) / len(checks) * 100))
+    return {"score": score, "checks": checks}
 
 
 def save_seo_pack(
@@ -817,6 +1053,47 @@ def save_seo_pack(
     backend: str,
     model: str,
 ) -> dict[str, Any]:
+    # Strip junk/noise hashtags (#Shorts, #viral, #Hinglish, etc.) deterministically
+    raw_ht = pack.get("hashtags") or []
+    if isinstance(raw_ht, str):
+        raw_ht = re.findall(r"#[A-Za-z0-9_]+", raw_ht)
+    clean_ht: list[str] = []
+    removed_junk: list[str] = []
+    seen_ht: set[str] = set()
+    for h in raw_ht:
+        tok = str(h).strip().lstrip("#")
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in BANNED_HASHTAGS:
+            removed_junk.append(f"#{tok}")
+            continue
+        if low not in seen_ht:
+            seen_ht.add(low)
+            clean_ht.append(f"#{tok}")
+    pack["hashtags"] = clean_ht[:4]
+
+    # Also scrub banned hashtags from the description text so copied description stays clean
+    desc = str(pack.get("description") or "")
+    for bad in removed_junk:
+        desc = re.sub(rf"(?<!\w){re.escape(bad)}\b\s*", "", desc, flags=re.IGNORECASE)
+    # Remove trailing hashtag line if it drifted and normalize cleanly
+    desc = re.sub(r"[ \t]+\n", "\n", desc).strip()
+    if pack["hashtags"]:
+        # Ensure clean hashtag footer matches filtered hashtags
+        lines = [ln for ln in desc.splitlines() if not (ln.strip() and all(w.startswith("#") for w in ln.strip().split()))]
+        desc = "\n".join(lines).rstrip() + "\n\n" + " ".join(pack["hashtags"])
+    pack["description"] = desc
+
+    # Normalize title_options <-> titles
+    raw_opts = pack.get("title_options")
+    if isinstance(raw_opts, list) and raw_opts and isinstance(raw_opts[0], dict):
+        pack["titles"] = [str(o.get("title") or "").strip() for o in raw_opts if o.get("title")]
+    else:
+        titles_list = [str(t).strip() for t in (pack.get("titles") or []) if str(t).strip()]
+        pack["titles"] = titles_list
+        pack["title_options"] = [{"title": t, "angle": "Option"} for t in titles_list]
+
     # Enforce 500-char YouTube tag limit cleanly
     raw_tags = pack.get("tags") or []
     if isinstance(raw_tags, str):
@@ -834,6 +1111,7 @@ def save_seo_pack(
     pack["tags"] = clean_tags
     pack["tags_csv"] = ", ".join(clean_tags)
     pack["tags_char_count"] = len(pack["tags_csv"])
+    pack["seo_audit"] = _compute_seo_audit(pack, language, removed_junk)
 
     rec_title = str(pack.get("recommended_title") or (pack.get("titles") or ["Untitled"])[0]).strip()
     now = _utc_now()

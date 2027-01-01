@@ -50,6 +50,13 @@ const avEl = {
   thumbBgBtn: document.getElementById("avThumbBgBtn"),
   thumbBgLabel: document.getElementById("avThumbBgLabel"),
   thumbBgClearBtn: document.getElementById("avThumbBgClearBtn"),
+  photoQuery: document.getElementById("avPhotoQuery"),
+  photoSearchBtn: document.getElementById("avPhotoSearchBtn"),
+  photoResults: document.getElementById("avPhotoResults"),
+  thumbGrade: document.getElementById("avThumbGrade"),
+  thumbScrim: document.getElementById("avThumbScrim"),
+  thumbScrimVal: document.getElementById("avThumbScrimVal"),
+  mobilePreviewChk: document.getElementById("avMobilePreviewChk"),
   thumbIncludeLogo: document.getElementById("avThumbIncludeLogo"),
   brandLogoNote: document.getElementById("avBrandLogoNote"),
   thumbAiBtn: document.getElementById("avThumbAiBtn"),
@@ -341,6 +348,10 @@ async function generateThumbConcept() {
     avEl.thumbBadge.value = data.badge || "";
     avEl.thumbAccentWord.value = data.accent_word || "";
     avEl.thumbStat.value = data.stat_callout || "";
+    if (data.photo_query && avEl.photoQuery) {
+      avEl.photoQuery.value = data.photo_query;
+      searchArchivalPhotos(data.photo_query);
+    }
     avState.currentImagePrompt = data.image_prompt || "";
     if (data.image_prompt || data.visual_direction) {
       avEl.thumbPromptText.value = data.image_prompt || "";
@@ -379,6 +390,8 @@ async function renderThumbnails() {
         aspect_ratio: avEl.thumbRatio.value,
         bg_filename: avState.bgFilename,
         include_logo: avEl.thumbIncludeLogo.checked,
+        photo_grade: avEl.thumbGrade?.value || "noir",
+        scrim_strength: Number(avEl.thumbScrim?.value || 0.58),
         image_prompt: avState.currentImagePrompt,
         script: avEl.scriptInput.value.trim(),
       }),
@@ -394,6 +407,69 @@ async function renderThumbnails() {
   } finally {
     avEl.thumbRenderBtn.disabled = false;
     avEl.thumbRenderBtn.textContent = "Render 3 Thumbnails";
+  }
+}
+
+async function searchArchivalPhotos(customQuery = "") {
+  const query = (customQuery || avEl.photoQuery?.value || "").trim();
+  if (!query) {
+    showStatus("Enter a search term like 'Samsung headquarters' or 'Amul'.", "warn", 3500);
+    return;
+  }
+  avEl.photoSearchBtn.disabled = true;
+  avEl.photoSearchBtn.textContent = "Searching…";
+  try {
+    const res = await fetch("/api/after-video/photo-search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Search failed");
+    const photos = data.photos || [];
+    avEl.photoResults.hidden = false;
+    if (!photos.length) {
+      avEl.photoResults.innerHTML = `<div class="av-empty" style="padding:8px;">No Wikimedia photos found for "${esc(query)}". Try a simpler noun.</div>`;
+      return;
+    }
+    avEl.photoResults.innerHTML = photos
+      .map(
+        (ph) => `
+        <button type="button" class="av-photo-tile" data-photo-url="${esc(ph.image_url)}" data-photo-title="${esc(ph.title)}" title="${esc(ph.title)} — ${esc(ph.license)}">
+          <img src="${esc(ph.thumb_url)}" alt="${esc(ph.title)}" loading="lazy" />
+          <span>${esc(ph.title)}</span>
+        </button>`
+      )
+      .join("");
+    avEl.photoResults.querySelectorAll("[data-photo-url]").forEach((btn) => {
+      btn.addEventListener("click", () => selectArchivalPhoto(btn.dataset.photoUrl, btn.dataset.photoTitle, btn));
+    });
+  } catch (err) {
+    showStatus(`Photo search error: ${err.message}`, "error");
+  } finally {
+    avEl.photoSearchBtn.disabled = false;
+    avEl.photoSearchBtn.textContent = "Find Photos";
+  }
+}
+
+async function selectArchivalPhoto(url, title, btnEl) {
+  showStatus(`Downloading "${title}" from Wikimedia…`, "info");
+  try {
+    const res = await fetch("/api/after-video/photo-download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Download failed");
+    avState.bgFilename = data.filename;
+    avEl.thumbBgLabel.textContent = `Wikimedia: ${title}`;
+    avEl.thumbBgClearBtn.hidden = false;
+    avEl.photoResults.querySelectorAll(".av-photo-tile").forEach((b) => b.classList.remove("selected"));
+    btnEl?.classList.add("selected");
+    showStatus(`Selected "${title}"! Click Render 3 Thumbnails to preview.`, "ok", 4500);
+  } catch (err) {
+    showStatus(`Photo download error: ${err.message}`, "error");
   }
 }
 
@@ -448,30 +524,57 @@ function buildFullSeoText(rec) {
 function renderSeoPack(rec) {
   if (!rec || !rec.pack) return;
   const p = rec.pack;
-  const titles = Array.isArray(p.titles) ? p.titles : [];
+  const titleOpts = Array.isArray(p.title_options) && p.title_options.length
+    ? p.title_options
+    : (Array.isArray(p.titles) ? p.titles.map((t) => ({ title: t, angle: "" })) : []);
   const hashtags = Array.isArray(p.hashtags) ? p.hashtags : [];
   const tagsCsv = p.tags_csv || (Array.isArray(p.tags) ? p.tags.join(", ") : "");
   const tagsLen = tagsCsv.length;
+  const audit = p.seo_audit || null;
 
   avEl.seoCopyAllBtn.disabled = false;
   avEl.seoExportJsonBtn.disabled = false;
   avEl.seoResult.className = "av-seo-grid";
   avEl.seoResult.innerHTML = `
+    ${
+      audit
+        ? `
+      <div class="av-card av-seo-audit-bar" style="grid-column:1 / -1;">
+        <div class="av-audit-score">
+          <span class="av-badge">${audit.score}/100</span>
+          <strong>Upload Quality Audit</strong>
+          ${p.primary_keyword ? `<span class="av-muted">Primary keyword: <b>${esc(p.primary_keyword)}</b></span>` : ""}
+        </div>
+        <div class="av-audit-checks">
+          ${(audit.checks || [])
+            .map(
+              (c) => `<span class="av-audit-pill ${c.ok ? "ok" : "warn"}" title="${esc(c.detail)}">${c.ok ? "✓" : "!"} ${esc(c.label)} <small>(${esc(c.detail)})</small></span>`
+            )
+            .join("")}
+        </div>
+      </div>`
+        : ""
+    }
+
     <div class="av-card av-seo-card">
       <div class="av-card-head">
         <h3>Title Options <small class="av-muted">(${esc(rec.model || rec.backend)})</small></h3>
         <button type="button" class="link-btn" data-copy-val="${esc(rec.recommended_title)}">Copy Recommended</button>
       </div>
       <div class="av-title-list">
-        ${titles
-          .map((t) => {
+        ${titleOpts
+          .map((opt) => {
+            const t = typeof opt === "string" ? opt : (opt.title || "");
+            const angle = typeof opt === "string" ? "" : (opt.angle || "");
             const isRec = t.trim().toLowerCase() === String(rec.recommended_title || "").trim().toLowerCase();
             return `
               <div class="av-title-row ${isRec ? "is-rec" : ""}">
                 <div>
                   ${isRec ? '<span class="av-badge">BEST PICK</span>' : ""}
+                  ${angle ? `<span class="av-tag-chip" style="margin-right:6px;padding:1px 6px;font-size:10px;">${esc(angle)}</span>` : ""}
                   <strong>${esc(t)}</strong>
                   <span class="av-char">${t.length}/100</span>
+                  <div class="field-caption" style="margin-top:2px;">Mobile preview: <code>${esc(t.slice(0, 38))}${t.length > 38 ? "…" : ""}</code></div>
                 </div>
                 <button type="button" class="btn-secondary av-mini-copy" data-copy-val="${esc(t)}">Copy</button>
               </div>`;
@@ -479,6 +582,7 @@ function renderSeoPack(rec) {
           .join("")}
       </div>
       ${p.recommended_reason ? `<p class="field-caption" style="margin-top:8px;"><strong>Why:</strong> ${esc(p.recommended_reason)}</p>` : ""}
+      ${p.hook_note ? `<p class="field-caption" style="margin-top:4px;"><strong>Opening hook check:</strong> ${esc(p.hook_note)}</p>` : ""}
     </div>
 
     <div class="av-card av-seo-card">
@@ -918,6 +1022,19 @@ function bindAfterVideo() {
 
   avEl.thumbAiBtn?.addEventListener("click", generateThumbConcept);
   avEl.thumbRenderBtn?.addEventListener("click", renderThumbnails);
+  avEl.photoSearchBtn?.addEventListener("click", () => searchArchivalPhotos());
+  avEl.photoQuery?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      searchArchivalPhotos();
+    }
+  });
+  avEl.thumbScrim?.addEventListener("input", () => {
+    if (avEl.thumbScrimVal) avEl.thumbScrimVal.textContent = `${Math.round(Number(avEl.thumbScrim.value) * 100)}%`;
+  });
+  avEl.mobilePreviewChk?.addEventListener("change", () => {
+    avEl.thumbGrid.classList.toggle("is-mobile-preview", avEl.mobilePreviewChk.checked);
+  });
   avEl.thumbBgBtn?.addEventListener("click", () => avEl.thumbBgInput.click());
   avEl.thumbBgInput?.addEventListener("change", (e) => uploadThumbBg(e.target.files?.[0]));
   avEl.thumbBgClearBtn?.addEventListener("click", () => {

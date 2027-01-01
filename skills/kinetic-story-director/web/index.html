@@ -542,15 +542,42 @@
               </div>
             </div>
 
+            <div class="field-group av-photo-finder">
+              <div class="label-row">
+                <label for="avPhotoQuery">Archival Photo Search (Free Wikimedia)</label>
+                <span class="field-meta">Optional — adds real documentary imagery</span>
+              </div>
+              <div class="av-upload-row">
+                <input type="text" id="avPhotoQuery" class="text-input" placeholder="e.g. Samsung headquarters, Lee Byung-chull, Amul" style="flex:1;min-width:140px;" />
+                <button type="button" class="btn-secondary av-compact-btn" id="avPhotoSearchBtn">Find Photos</button>
+              </div>
+              <div class="av-photo-results" id="avPhotoResults" hidden></div>
+            </div>
+
             <div class="av-form-row-2">
               <div class="field-group">
-                <label>Backdrop Photo (optional)</label>
+                <label>Backdrop Photo</label>
                 <div class="av-upload-row">
                   <input type="file" id="avThumbBgInput" accept=".png,.jpg,.jpeg,.webp,image/*" hidden />
                   <button type="button" class="btn-secondary av-compact-btn" id="avThumbBgBtn">Upload Photo</button>
                   <span class="field-meta" id="avThumbBgLabel">Editorial dark gradient</span>
                   <button type="button" class="link-btn" id="avThumbBgClearBtn" hidden>Clear</button>
                 </div>
+              </div>
+              <div class="field-group">
+                <label for="avThumbGrade">Photo Color Grade</label>
+                <select id="avThumbGrade">
+                  <option value="noir">Noir Brass Duotone</option>
+                  <option value="bw">B&amp;W Archival</option>
+                  <option value="color">Full Color (Moody)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="av-form-row-2">
+              <div class="field-group">
+                <label for="avThumbScrim">Text Scrim Darkness <strong id="avThumbScrimVal">58%</strong></label>
+                <input type="range" id="avThumbScrim" min="0.2" max="0.9" step="0.04" value="0.58" />
               </div>
               <div class="field-group av-check-wrap">
                 <label class="av-checkbox-label">
@@ -578,7 +605,13 @@
           <div class="av-card av-gallery-card">
             <div class="av-card-head">
               <h2>Generated Variations</h2>
-              <span class="field-meta" id="avThumbGalleryMeta">3 crisp local PNG layouts</span>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <label class="av-checkbox-label" style="font-size:12px;">
+                  <input type="checkbox" id="avMobilePreviewChk" />
+                  <span>Mobile feed preview</span>
+                </label>
+                <span class="field-meta" id="avThumbGalleryMeta">3 documentary layouts</span>
+              </div>
             </div>
             <div class="av-thumb-grid" id="avThumbGrid">
               <div class="av-empty">Paste a script and click <strong>Generate Concept (AI)</strong> or enter a headline, then click <strong>Render 3 Thumbnails</strong>.</div>
