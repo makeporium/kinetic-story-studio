@@ -1967,7 +1967,13 @@ textarea.text-input {
 /* ---------- AFTER VIDEO WORKSPACE ---------- */
 .shell[hidden],
 .av-shell[hidden],
-.av-pane[hidden] {
+.av-pane[hidden],
+.av-card[hidden],
+.av-shared-script[hidden],
+.av-inline-form[hidden],
+.av-photo-results[hidden],
+.av-history-strip[hidden],
+.av-status-bar[hidden] {
   display: none !important;
 }
 
@@ -2266,6 +2272,31 @@ textarea.text-input {
 .av-thumb-item.is-vert img { aspect-ratio: 9 / 16; }
 .av-thumb-item.is-wide img { aspect-ratio: 16 / 9; }
 
+.av-thumb-item {
+  position: relative;
+}
+
+.av-thumb-grid.show-safe-zone .av-thumb-item.is-vert::before,
+.av-thumb-grid.show-safe-zone .av-thumb-item.is-vert::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 11%;
+  background: rgba(220, 38, 38, 0.24);
+  border-color: rgba(248, 113, 113, 0.85);
+  pointer-events: none;
+  z-index: 2;
+}
+.av-thumb-grid.show-safe-zone .av-thumb-item.is-vert::before {
+  top: 0;
+  border-bottom: 1.5px dashed rgba(248, 113, 113, 0.9);
+}
+.av-thumb-grid.show-safe-zone .av-thumb-item.is-vert::after {
+  bottom: 58px;
+  border-top: 1.5px dashed rgba(248, 113, 113, 0.9);
+}
+
 .av-thumb-item figcaption {
   padding: 8px 10px;
   display: flex;
@@ -2526,6 +2557,15 @@ textarea.text-input {
   border-radius: 8px;
   background: var(--paper);
   border: 1px solid var(--rule);
+}
+
+.av-inline-form .av-form-row-2 {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.av-inline-form select,
+.av-inline-form input {
+  min-width: 0;
+  width: 100%;
 }
 
 .av-form-actions {

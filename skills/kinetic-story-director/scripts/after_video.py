@@ -204,6 +204,20 @@ def open_db(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _no_em_dash(val: Any) -> Any:
+    """Recursively replace em dashes (—) and en dashes (–) with clean ASCII hyphens/commas."""
+    if isinstance(val, str):
+        s = re.sub(r"\s*—\s*", " - ", val)
+        s = re.sub(r"(\d)\s*–\s*(\d)", r"\1-\2", s)
+        s = re.sub(r"\s*–\s*", " - ", s)
+        return s.strip() if val == val.strip() else s
+    if isinstance(val, list):
+        return [_no_em_dash(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _no_em_dash(v) for k, v in val.items()}
+    return val
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -277,8 +291,15 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int, 
 
 
 def _grade_photo(photo: Image.Image, preset: dict[str, Any], grade: str = "noir") -> Image.Image:
-    """Apply cinematic documentary color grading to a backdrop photo."""
+    """Apply cinematic documentary color grading with auto-exposure so dark archival photos never crush."""
     img = photo.convert("RGB")
+    # Auto-lift very dark vintage portraits/buildings gently before contrast grading
+    luma_mean = float(np.asarray(img.convert("L"), dtype=np.float32).mean())
+    if luma_mean < 92.0:
+        lift = min(1.55, 108.0 / max(32.0, luma_mean))
+        img = ImageEnhance.Brightness(img).enhance(lift)
+    elif luma_mean > 190.0:
+        img = ImageEnhance.Brightness(img).enhance(0.86)
     img = ImageEnhance.Contrast(img).enhance(1.18)
     g = (grade or "noir").strip().lower()
     if g == "color":
@@ -564,10 +585,10 @@ def render_thumbnail_variants(
     badge_bg_rgb = _hex_rgb(preset["badge_bg"])
     fk = preset["font_kind"]
 
-    clean_headline = (headline or "THE UNTOLD STORY").strip().upper()
-    clean_sub = (subline or "").strip()
-    clean_badge = (badge or preset["default_tag"]).strip().upper()[:28]
-    clean_stat = (stat_callout or "").strip().upper()[:24]
+    clean_headline = _no_em_dash((headline or "THE UNTOLD STORY").strip()).upper()
+    clean_sub = _no_em_dash((subline or "").strip())
+    clean_badge = _no_em_dash((badge or preset["default_tag"]).strip()).upper()[:28]
+    clean_stat = _no_em_dash((stat_callout or "").strip()).upper()[:24]
 
     if not accent_word:
         tokens = [t for t in re.findall(r"[A-Za-z0-9₹$%]+", clean_headline) if len(t) >= 3]
@@ -644,12 +665,12 @@ def render_thumbnail_variants(
             font_sub = _load_font("sans", int(w * (0.033 if is_vert else 0.022)), bold=False)
 
             if is_vert:
-                # Top archival photo window
-                fw0, fy0 = pad_x, int(h * 0.105)
+                # Top archival photo window kept strictly inside YouTube's 2:3 Shorts-shelf safe zone
+                fw0, fy0 = pad_x, int(h * 0.135)
                 fw1, fy1 = w - pad_x, int(h * 0.505)
-                text_top = fy1 + int(h * 0.055)
+                text_top = fy1 + int(h * 0.048)
                 text_x, text_w = pad_x, max_tw
-                start_head = int(w * 0.106)
+                start_head = int(w * 0.102)
             else:
                 # Side-by-side documentary magazine split on 16:9
                 fw0, fy0 = int(w * 0.52), int(h * 0.12)
@@ -718,6 +739,9 @@ def render_thumbnail_variants(
             font_head, lines, head_size = _fit_headline_font(draw, clean_headline, "sans", start_head, int(max_tw * 0.94), 4 if is_vert else 3)
             lh = int(head_size * 1.24)
             start_y = int(h * (0.48 if is_vert else 0.45) - (len(lines) * lh) / 2)
+            # Keep headline + top badges strictly inside 2:3 Shorts safe band (13%–85%)
+            if is_vert:
+                start_y = max(int(h * 0.25), min(start_y, int(h * 0.50)))
 
             y_top = start_y - int(h * 0.085)
             _, _, bx1, _ = _draw_pill_text(
@@ -749,9 +773,11 @@ def render_thumbnail_variants(
 
         if include_logo:
             lsize = int(min(w, h) * 0.115)
-            # Keep bottom-left logo placement on 16:9 dossier so it never grazes the framed photo edge
+            # YouTube's Shorts shelf crops ~10-11% off top/bottom of 9:16 covers (2:3 ratio).
+            # Keep logo inside the safe zone so TMF never gets sliced on the Shorts shelf!
             logo_x = int(w * 0.065) if (v_key == "dossier" and not is_vert) else (w - lsize - int(w * 0.06))
-            _paste_brand_logo(canvas, logo_x, h - lsize - int(h * 0.048), lsize)
+            bottom_pad = int(h * 0.125) if is_vert else int(h * 0.048)
+            _paste_brand_logo(canvas, logo_x, h - lsize - bottom_pad, lsize)
 
         fname = f"thumb_{batch_id}_{v_key}_{ratio.replace(':', 'x')}.png"
         fpath = THUMBS_DIR / fname
@@ -814,19 +840,19 @@ def save_thumbnail_record(
     }
 
 
-def search_archival_images(query: str, limit: int = 6) -> list[dict[str, str]]:
-    """Search free licensed archival/editorial photos via Wikipedia API (zero API key required)."""
-    q = (query or "").strip()
-    if not q:
-        raise ValueError("Enter a search term (e.g. 'Samsung headquarters' or 'Lee Byung-chull').")
+_BAD_WIKI_PREFIXES = ("list of ", "index of ", "category:", "template:", "wikipedia:", "outline of ", "timeline of ")
+_BAD_PHOTO_WORDS = ("flag of", "coat of arms", "logo", "wordmark", "icon", "map of", "seal of", "signature")
+
+
+def _search_single_wiki_query(query: str, per_query: int = 8) -> list[dict[str, str]]:
     headers = {"User-Agent": "OmniAnimateStudio/1.0 (local documentary thumbnail studio)"}
     resp = requests.get(
         "https://en.wikipedia.org/w/api.php",
         params={
             "action": "query",
             "generator": "search",
-            "gsrsearch": q,
-            "gsrlimit": max(6, min(14, limit * 2)),
+            "gsrsearch": query,
+            "gsrlimit": max(6, min(14, per_query)),
             "prop": "pageimages|info",
             "piprop": "thumbnail|original",
             "pithumbsize": 1200,
@@ -837,27 +863,69 @@ def search_archival_images(query: str, limit: int = 6) -> list[dict[str, str]]:
         timeout=15,
     )
     if resp.status_code != 200:
-        raise ValueError(f"Wikipedia image search error {resp.status_code}")
+        return []
     pages = ((resp.json() or {}).get("query") or {}).get("pages") or {}
-    results: list[dict[str, str]] = []
-    seen: set[str] = set()
+    items: list[dict[str, str]] = []
     for page in sorted(pages.values(), key=lambda x: x.get("index", 999)):
-        thumb = (page.get("thumbnail") or {}).get("source") or ""
-        orig = (page.get("original") or {}).get("source") or ""
-        if not thumb or thumb.lower().endswith(".svg") or orig.lower().endswith(".svg"):
+        title = str(page.get("title") or "").strip()
+        t_low = title.lower()
+        if any(t_low.startswith(p) for p in _BAD_WIKI_PREFIXES):
             continue
-        if thumb in seen:
+        thumb_obj = page.get("thumbnail") or {}
+        thumb = str(thumb_obj.get("source") or "")
+        orig = str((page.get("original") or {}).get("source") or "")
+        tw = int(thumb_obj.get("width") or 0)
+        th = int(thumb_obj.get("height") or 0)
+        if not thumb:
             continue
-        seen.add(thumb)
-        results.append({
-            "title": str(page.get("title") or "Untitled"),
+        low_url = (thumb + " " + orig).lower()
+        if any(low_url.endswith(ext) for ext in (".svg", ".gif")) or ".svg.png" in low_url:
+            continue
+        if any(bw in low_url for bw in _BAD_PHOTO_WORDS) or any(bw in t_low for bw in _BAD_PHOTO_WORDS):
+            continue
+        # Skip tiny thumbnails / flat wordmark banners
+        if tw and th and (max(tw, th) < 320 or (tw / max(1, th) > 3.2)):
+            continue
+        items.append({
+            "title": title,
             "thumb_url": thumb,
             "image_url": thumb,
             "source_url": str(page.get("fullurl") or ""),
             "license": "Wikimedia / Wikipedia (verify attribution)",
+            "width": str(tw),
+            "height": str(th),
         })
-        if len(results) >= limit:
-            break
+    return items
+
+
+def search_archival_images(query: str, limit: int = 6, queries: list[str] | None = None) -> list[dict[str, str]]:
+    """Search clean archival/editorial photos via Wikipedia API, filtering out lists, logos, and SVGs."""
+    all_q: list[str] = []
+    for cand in ([query] + (queries or [])):
+        s = str(cand or "").strip()
+        if s and s.lower() not in {x.lower() for x in all_q}:
+            all_q.append(s)
+    if not all_q:
+        raise ValueError("Enter a search term (e.g. 'Samsung headquarters' or 'Lee Byung-chull').")
+
+    results: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    # Interleave top hits from each query for strong visual variety
+    buckets = [_search_single_wiki_query(q, per_query=8) for q in all_q[:3]]
+    max_len = max((len(b) for b in buckets), default=0)
+    for idx in range(max_len):
+        for bucket in buckets:
+            if idx >= len(bucket):
+                continue
+            item = bucket[idx]
+            if item["thumb_url"] in seen_urls or item["title"].lower() in seen_titles:
+                continue
+            seen_urls.add(item["thumb_url"])
+            seen_titles.add(item["title"].lower())
+            results.append(item)
+            if len(results) >= limit:
+                return results
     return results
 
 
@@ -925,22 +993,30 @@ def extract_json_block(text: str) -> dict[str, Any]:
 
 def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio: str, style_name: str) -> str:
     return (
-        "You are a senior YouTube thumbnail creative director. "
-        "Analyze the video script and design a high-CTR, non-clickbait thumbnail concept.\n"
+        "You are a senior YouTube documentary thumbnail creative director (MagnatesMedia / Bloomberg Originals / Johnny Harris craft).\n"
+        "Analyze the video script and design a scroll-stopping, non-clickbait thumbnail concept.\n"
         f"Channel: {channel_name or 'The Margin Files'}\n"
         f"Aspect ratio: {aspect_ratio}\n"
         f"Visual style preset: {style_name}\n\n"
+        "Rules:\n"
+        "- headline: 2 to 4 words MAX, UPPERCASE, huge contrast/curiosity punch.\n"
+        "- subline: 4 to 7 crisp words adding NEW curiosity — DO NOT repeat stat_callout or headline words.\n"
+        "- accent_word: the SINGLE sharpest shock/entity word inside headline.\n"
+        "- photo_queries: 3 distinct, concrete 2-3 word English Wikipedia search terms (e.g. ['Samsung Town', 'Lee Byung-chull', 'Daegu Korea']) — avoid abstract nouns.\n"
+        "- image_prompt: single crisp photorealistic prompt (no text/letters/numbers/logos, clean negative space for typography).\n"
+        "- NEVER use em dashes or en dashes anywhere in any field. Use commas, periods, or simple hyphens only.\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema (no extra commentary):\n"
         "```json\n"
         "{\n"
-        '  "headline": "2 to 5 punchy words MAX (UPPERCASE)",\n'
-        '  "subline": "Short 5 to 9 word curiosity line",\n'
-        '  "badge": "1 to 3 word editorial kicker (e.g. CASE STUDY, UNTOLD STORY)",\n'
-        '  "accent_word": "Single key word from headline to highlight",\n'
-        '  "stat_callout": "Optional dramatic fact/year/number from the script (e.g. 1938 or $10B) or empty string",\n'
-        '  "photo_query": "2 to 3 English words to search Wikipedia/Wikimedia for a real archival photo (e.g. Samsung headquarters, Amul dairy, Nokia 3310)",\n'
-        '  "visual_direction": "1-2 sentences describing composition and visual focal point",\n'
-        '  "image_prompt": "Detailed photorealistic editorial prompt (no text overlays) for generating a backdrop photo if desired"\n'
+        '  "headline": "2 to 4 punchy words MAX (UPPERCASE)",\n'
+        '  "subline": "Short 4 to 7 word curiosity hook (do NOT repeat stat_callout)",\n'
+        '  "badge": "1 to 2 word editorial kicker (e.g. CASE STUDY, ORIGIN FILE)",\n'
+        '  "accent_word": "Single shock word from headline to highlight",\n'
+        '  "stat_callout": "Optional dramatic fact/year/number from script (e.g. 1938 or $10B) or empty string",\n'
+        '  "photo_query": "Best single 2-3 word English Wikipedia photo search term",\n'
+        '  "photo_queries": ["Term 1", "Term 2", "Term 3"],\n'
+        '  "visual_direction": "1-2 sentences describing composition and focal point",\n'
+        '  "image_prompt": "One concise photorealistic editorial prompt (no text overlays, no watermarks)"\n'
         "}\n"
         "```\n\n"
         f"Script:\n{script.strip()[:6000]}"
@@ -981,7 +1057,8 @@ def build_seo_prompt(script: str, channel_name: str, language: str, format_type:
         "4. TAG BUDGET: Fill 380–480 characters (out of 500 max) with real searchable phrases, founder/brand names, transliteration variants, and niche queries (e.g. 'how samsung started', 'samsung business story', 'brand origin documentary').\n"
         "5. PINNED COMMENT: Give a sharp insight or binary/3-choice question naming real next companies/topics (beats generic 'did you know?').\n"
         "6. PLAYLIST: Name an editorial series playlist (e.g. 'Company Origin Stories'), not generic clickbait.\n"
-        f"7. {script_rule}\n\n"
+        f"7. {script_rule}\n"
+        "8. NO EM DASHES: NEVER use em dashes or en dashes anywhere in titles, description, comments, or notes. Use periods, commas, or standard hyphens (-) only.\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema:\n"
         "```json\n"
         "{\n"
@@ -1111,6 +1188,7 @@ def save_seo_pack(
     pack["tags"] = clean_tags
     pack["tags_csv"] = ", ".join(clean_tags)
     pack["tags_char_count"] = len(pack["tags_csv"])
+    pack = _no_em_dash(pack)
     pack["seo_audit"] = _compute_seo_audit(pack, language, removed_junk)
 
     rec_title = str(pack.get("recommended_title") or (pack.get("titles") or ["Untitled"])[0]).strip()
@@ -1164,30 +1242,56 @@ def resolve_youtube_id(raw: str) -> str:
 
 
 def fetch_youtube_video_stats(video_id: str, api_key: str) -> dict[str, Any]:
-    if not api_key:
-        raise ValueError("Configure a free YouTube Data API v3 key in API Settings to auto-sync live stats.")
     if not video_id:
         raise ValueError("This video does not have a valid YouTube Video ID or URL.")
-    resp = requests.get(
-        "https://www.googleapis.com/youtube/v3/videos",
-        params={"part": "statistics,snippet", "id": video_id, "key": api_key},
-        timeout=20,
+    if api_key:
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "statistics,snippet", "id": video_id, "key": api_key},
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"YouTube API error {resp.status_code}: {resp.text[:260]}")
+        items = (resp.json() or {}).get("items") or []
+        if not items:
+            raise ValueError(f"No public YouTube video found for ID '{video_id}'.")
+        item = items[0]
+        stats = item.get("statistics") or {}
+        snip = item.get("snippet") or {}
+        return {
+            "views": int(stats.get("viewCount") or 0),
+            "likes": int(stats.get("likeCount") or 0),
+            "comments": int(stats.get("commentCount") or 0),
+            "title": snip.get("title") or "",
+            "published_at": snip.get("publishedAt") or "",
+            "source": "youtube_api",
+        }
+
+    # Optional zero-key fallback if user has yt-dlp installed locally
+    import shutil
+    import subprocess
+    if shutil.which("yt-dlp"):
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        proc = subprocess.run(
+            ["yt-dlp", "-J", "--skip-download", "--no-warnings", url],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            return {
+                "views": int(data.get("view_count") or 0),
+                "likes": int(data.get("like_count") or 0),
+                "comments": int(data.get("comment_count") or 0),
+                "title": str(data.get("title") or ""),
+                "published_at": str(data.get("upload_date") or ""),
+                "source": "yt_dlp",
+            }
+
+    raise ValueError(
+        "No YouTube Data API v3 key configured yet. Open API Settings -> paste a free YouTube Data API v3 key "
+        "(Google Cloud Console -> APIs & Services -> enable YouTube Data API v3 -> Create API key), "
+        "OR click 'Log Real Snapshot' below to enter views manually."
     )
-    if resp.status_code != 200:
-        raise ValueError(f"YouTube API error {resp.status_code}: {resp.text[:260]}")
-    items = (resp.json() or {}).get("items") or []
-    if not items:
-        raise ValueError(f"No public YouTube video found for ID '{video_id}'.")
-    item = items[0]
-    stats = item.get("statistics") or {}
-    snip = item.get("snippet") or {}
-    return {
-        "views": int(stats.get("viewCount") or 0),
-        "likes": int(stats.get("likeCount") or 0),
-        "comments": int(stats.get("commentCount") or 0),
-        "title": snip.get("title") or "",
-        "published_at": snip.get("publishedAt") or "",
-    }
 
 
 def add_tracked_video(
@@ -1232,6 +1336,17 @@ def delete_tracked_video(video_id: int) -> bool:
         return cur.rowcount > 0
 
 
+def update_video_title_if_shorthand(video_id: int, live_title: str) -> None:
+    clean = _no_em_dash((live_title or "").strip())
+    if not clean:
+        return
+    with open_db() as conn:
+        row = conn.execute("SELECT title FROM after_video_videos WHERE id = ?", (video_id,)).fetchone()
+        if row and (len(row["title"].strip()) <= 16 or " " not in row["title"].strip()):
+            conn.execute("UPDATE after_video_videos SET title = ? WHERE id = ?", (clean, video_id))
+            conn.commit()
+
+
 def add_snapshot(
     video_id: int,
     *,
@@ -1248,10 +1363,24 @@ def add_snapshot(
     source: str = "manual",
 ) -> dict[str, Any]:
     rec = _parse_iso(recorded_at).isoformat() if recorded_at.strip() else _utc_now()
+    rec_dt = _parse_iso(rec)
+    v_int, l_int, c_int = max(0, int(views)), max(0, int(likes)), max(0, int(comments))
     with open_db() as conn:
         row = conn.execute("SELECT id FROM after_video_videos WHERE id = ?", (video_id,)).fetchone()
         if not row:
             raise ValueError("Tracked video not found.")
+        # Prevent rapid-click duplicate rows (same views/likes/comments within 3 minutes from same source)
+        last = conn.execute(
+            "SELECT * FROM after_video_snapshots WHERE video_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+            (video_id,),
+        ).fetchone()
+        has_extra = any(x is not None for x in (shares, impressions, ctr_pct, avg_view_duration_sec, stayed_to_watch_pct, subs_gained))
+        if last and not has_extra and last["source"] == source:
+            age_sec = abs((rec_dt - _parse_iso(last["recorded_at"])).total_seconds())
+            if age_sec <= 180 and last["views"] == v_int and last["likes"] == l_int and last["comments"] == c_int:
+                conn.execute("UPDATE after_video_snapshots SET recorded_at = ? WHERE id = ?", (rec, last["id"]))
+                conn.commit()
+                return {"id": last["id"], "video_id": video_id, "recorded_at": rec, "deduped": True}
         cur = conn.execute(
             """
             INSERT INTO after_video_snapshots (
@@ -1261,7 +1390,7 @@ def add_snapshot(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                video_id, rec, max(0, int(views)), max(0, int(likes)), max(0, int(comments)),
+                video_id, rec, v_int, l_int, c_int,
                 int(shares) if shares is not None else None,
                 int(impressions) if impressions is not None else None,
                 float(ctr_pct) if ctr_pct is not None else None,
@@ -1301,11 +1430,22 @@ def compute_reach_metrics(video: dict[str, Any], snapshots: list[dict[str, Any]]
     ordered = sorted(snapshots, key=lambda s: _parse_iso(s["recorded_at"]))
     series: list[dict[str, Any]] = []
 
+    # Collapse rapid duplicate snapshots when calculating true velocity so rapid clicks never look like a stall
+    deduped: list[dict[str, Any]] = []
+    for s in ordered:
+        if deduped:
+            prev = deduped[-1]
+            dt_sec = abs((_parse_iso(s["recorded_at"]) - _parse_iso(prev["recorded_at"])).total_seconds())
+            same_counts = (int(s["views"]) == int(prev["views"]) and int(s["likes"]) == int(prev["likes"]) and int(s["comments"]) == int(prev["comments"]))
+            if dt_sec <= 180 and same_counts and s.get("ctr_pct") is None and s.get("stayed_to_watch_pct") is None and s.get("avg_view_duration_sec") is None:
+                continue
+        deduped.append(s)
+
     prev_dt = pub_dt
     prev_views = 0
     vphs: list[float] = []
 
-    for s in ordered:
+    for s in deduped:
         sdt = _parse_iso(s["recorded_at"])
         dt_hr = max(0.1, (sdt - prev_dt).total_seconds() / 3600.0)
         delta_views = max(0, int(s["views"]) - prev_views)
@@ -1329,47 +1469,57 @@ def compute_reach_metrics(video: dict[str, Any], snapshots: list[dict[str, Any]]
         prev_dt = sdt
         prev_views = int(s["views"])
 
-    latest = ordered[-1]
+    latest = deduped[-1]
     latest_views = int(latest["views"])
+    # Carry forward the most recent non-null manual Studio metrics (so YouTube API sync never erases them!)
+    last_ctr = next((s["ctr_pct"] for s in reversed(ordered) if s["ctr_pct"] is not None), None)
+    last_stayed = next((s["stayed_to_watch_pct"] for s in reversed(ordered) if s["stayed_to_watch_pct"] is not None), None)
+    last_avd = next((s["avg_view_duration_sec"] for s in reversed(ordered) if s["avg_view_duration_sec"] is not None), None)
+
     peak_vph = max(vphs) if vphs else 0.0
     latest_vph = vphs[-1] if vphs else 0.0
     avg_vph = latest_views / hours_since_pub
     decay_pct = ((peak_vph - latest_vph) / peak_vph * 100.0) if peak_vph > 0 else 0.0
     eng_rate = ((int(latest["likes"]) + int(latest["comments"]) + int(latest["shares"] or 0)) / latest_views * 100.0) if latest_views > 0 else 0.0
 
-    # Reach plateau detection grounded in real velocity decay
-    if len(ordered) == 1 and hours_since_pub < 6:
+    # Reach plateau detection grounded in real velocity decay (never call a <2h Short "stopped"!)
+    if hours_since_pub < 2.0:
+        phase, label = "testing", "Early Test Batch"
+        verdict = "WAIT"
+        window = "Too early to judge. Check again in 4-6 hours after real Shorts feed batches finish."
+    elif len(deduped) == 1 and hours_since_pub < 6:
         phase, label = "insufficient_data", "Need 1 more snapshot"
         verdict = "WAIT"
-        window = "Log another snapshot in 4–6 hours to measure velocity"
+        window = "Log another snapshot in 4-6 hours to measure velocity"
     elif peak_vph > 0 and latest_vph <= max(5.0, peak_vph * 0.15) and hours_since_pub >= 6:
         phase, label = "plateaued", "Reach Stopped / Plateaued"
         verdict = "UPLOAD_NOW"
-        window = "Ready now — reach dropped sharply from peak velocity"
+        window = "Ready now - reach dropped sharply from peak velocity"
     elif len(vphs) >= 2 and latest_vph >= peak_vph * 0.85 and latest_vph > 10:
         phase, label = "rising", "Rising / Active Push"
         verdict = "WAIT"
-        window = "Wait 18–24 hours — video is still getting active push"
+        window = "Wait 18-24 hours - video is still getting active push"
     elif decay_pct >= 50.0:
         phase, label = "slowing", "Slowing Down"
         verdict = "PREPARE_NEXT"
-        window = "Prepare next video — upload in 4–8 hours if velocity stays low"
+        window = "Prepare next video - upload in 4-8 hours if velocity stays low"
     else:
         phase, label = "steady", "Steady Growth"
         verdict = "WAIT"
-        window = "Wait 10–16 hours — check again after next snapshot"
+        window = "Wait 10-16 hours - check again after next snapshot"
 
     return {
         "phase": phase,
         "phase_label": label,
         "hours_since_publish": round(hours_since_pub, 1),
         "snapshot_count": len(ordered),
+        "unique_snapshot_count": len(deduped),
         "latest_views": latest_views,
         "latest_likes": int(latest["likes"]),
         "latest_comments": int(latest["comments"]),
-        "latest_ctr_pct": latest["ctr_pct"],
-        "latest_stayed_to_watch_pct": latest["stayed_to_watch_pct"],
-        "latest_avg_view_duration_sec": latest["avg_view_duration_sec"],
+        "latest_ctr_pct": last_ctr,
+        "latest_stayed_to_watch_pct": last_stayed,
+        "latest_avg_view_duration_sec": last_avd,
         "peak_vph": round(peak_vph, 1),
         "latest_vph": round(latest_vph, 1),
         "avg_vph": round(avg_vph, 1),
@@ -1384,40 +1534,52 @@ def compute_reach_metrics(video: dict[str, Any], snapshots: list[dict[str, Any]]
 def build_analytics_prompt(video: dict[str, Any], metrics: dict[str, Any], channel_videos: list[dict[str, Any]]) -> str:
     compact_series = metrics.get("series") or []
     recent_lines = [
-        f"- +{s['hours_from_pub']}h: {s['views']} views (Δ{s['delta_views']}, {s['vph']} views/hr), "
+        f"- +{s['hours_from_pub']}h: {s['views']} views (delta +{s['delta_views']}, {s['vph']} views/hr), "
         f"{s['likes']} likes, {s['comments']} comments"
         + (f", CTR {s['ctr_pct']}%" if s.get("ctr_pct") is not None else "")
         + (f", Stayed {s['stayed_to_watch_pct']}%" if s.get("stayed_to_watch_pct") is not None else "")
         + (f", AVD {s['avg_view_duration_sec']}s" if s.get("avg_view_duration_sec") is not None else "")
         for s in compact_series[-12:]
     ]
+    retention_line = (
+        f"Latest known Studio retention metrics (carried forward across API syncs): "
+        f"CTR={metrics.get('latest_ctr_pct') if metrics.get('latest_ctr_pct') is not None else 'not logged'}, "
+        f"Stayed-to-watch={str(metrics.get('latest_stayed_to_watch_pct')) + '%' if metrics.get('latest_stayed_to_watch_pct') is not None else 'not logged'}, "
+        f"Avg View Duration={str(metrics.get('latest_avg_view_duration_sec')) + 's' if metrics.get('latest_avg_view_duration_sec') is not None else 'not logged'}."
+    )
     cadence_lines = [
         f"- {v['title']} ({v['format_type']}, pub {v['published_at'][:16]}): {v['metrics']['latest_views']} views, phase={v['metrics']['phase']}"
         for v in channel_videos[:6]
     ]
     return (
-        "You are an analytical YouTube growth strategist. "
+        "You are an analytical YouTube growth strategist for a documentary business-stories channel (The Margin Files). "
         "Analyze ONLY the real performance snapshots provided below. "
-        "NEVER fabricate missing metrics (if CTR or AVD is missing, note it plainly). "
-        "Your main job is to judge whether this video's algorithmic reach is still active or has stopped, "
-        "and tell the creator concretely in how much time to upload the next video.\n\n"
+        "NEVER fabricate missing metrics (and DO NOT say a retention metric is missing if it appears in the carried-forward line below). "
+        "If the video is under 2 hours old, treat velocity drops carefully as normal early Shorts test-batch gaps rather than dead reach.\n\n"
+        "STRICT RULES:\n"
+        "1. NEXT VIDEO IDEA: NEVER suggest making another video about the SAME company/topic just analyzed. "
+        "Recommend a DIFFERENT real company, founder, or business story in the same niche (e.g., Nokia, Sony, Amul, McDonald's, Nintendo, Lego, Flipkart, Tata, IKEA). "
+        "Explain concretely WHAT story hook to open with and WHY its pacing/structure improves on the current video's real metrics (Stayed %, AVD, likes, comments).\n"
+        "2. NO EM DASHES: NEVER use em dashes or en dashes anywhere in your output. Use commas, periods, or simple hyphens (-) only.\n"
+        "3. TITLE NOTE: If the tracker label is a short internal label (like one word), do NOT assume it is the real public YouTube title.\n\n"
         f"Video: {video['title']} ({video['format_type']})\n"
         f"Published: {video['published_at']} ({metrics['hours_since_publish']}h ago)\n"
         f"Peak velocity: {metrics['peak_vph']} views/hr | Latest velocity: {metrics['latest_vph']} views/hr | Decay from peak: {metrics['velocity_decay_pct']}%\n"
-        f"Engagement rate: {metrics['engagement_rate_pct']}% | Computed phase: {metrics['phase_label']}\n\n"
-        "Snapshots:\n" + ("\n".join(recent_lines) if recent_lines else "None") + "\n\n"
+        f"Engagement rate: {metrics['engagement_rate_pct']}% | Computed phase: {metrics['phase_label']}\n"
+        f"{retention_line}\n\n"
+        "Deduplicated snapshots:\n" + ("\n".join(recent_lines) if recent_lines else "None") + "\n\n"
         "Recent channel history:\n" + ("\n".join(cadence_lines) if cadence_lines else "Only this video tracked") + "\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema:\n"
         "```json\n"
         "{\n"
         '  "verdict": "WAIT or PREPARE_NEXT or UPLOAD_NOW",\n'
-        '  "next_upload_window": "Concrete timing, e.g. Upload in 6-8 hours, or Upload now (reach plateaued)",\n'
-        '  "reach_status": "1-2 sentence diagnosis of whether reach is rising, steady, slowing, or stopped",\n'
-        '  "summary": "2-3 sentence honest read of the numbers so far",\n'
+        '  "next_upload_window": "Concrete timing, e.g. Upload in 6-8 hours, or Wait until +4h snapshot",\n'
+        '  "reach_status": "1-2 sentence diagnosis of whether reach is in early testing, rising, steady, slowing, or stopped",\n'
+        '  "summary": "2-3 sentence honest read using the actual views, engagement, Stayed %, and AVD numbers",\n'
         '  "strengths": ["Up to 3 specific positives grounded in the numbers"],\n'
-        '  "improvements": ["Up to 3 concrete things to improve in the next video"],\n'
-        '  "next_video_angle": "1 sentence on what topic/hook pacing to test next",\n'
-        '  "confidence": "low or medium or high (based on how many snapshots exist)"\n'
+        '  "improvements": ["Up to 3 concrete structural fixes for the next video (hook, retention, comment CTA, pacing)"],\n'
+        '  "next_video_angle": "2-3 sentences pitching a DIFFERENT company/story with the exact opening hook and why it should beat this video\'s metrics",\n'
+        '  "confidence": "low or medium or high (based on age and number of spaced snapshots)"\n'
         "}\n"
         "```"
     )
@@ -1429,6 +1591,7 @@ def save_analytics_report(
     backend: str,
     model: str,
 ) -> dict[str, Any]:
+    report = _no_em_dash(report)
     verdict = str(report.get("verdict") or "WAIT").upper()
     if verdict not in ("WAIT", "PREPARE_NEXT", "UPLOAD_NOW"):
         verdict = "PREPARE_NEXT"

@@ -2815,7 +2815,9 @@ def _make_handler(manager: JobManager):
             if path == "/api/after-video/photo-search":
                 try:
                     body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-                    photos = after_video.search_archival_images(str(body.get("query") or ""), limit=6)
+                    raw_qs = body.get("queries")
+                    q_list = [str(x) for x in raw_qs] if isinstance(raw_qs, list) else None
+                    photos = after_video.search_archival_images(str(body.get("query") or ""), limit=6, queries=q_list)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
@@ -2870,7 +2872,7 @@ def _make_handler(manager: JobManager):
                         label="Thumbnail Concept",
                         temperature=0.65,
                     )
-                    concept = after_video.extract_json_block(reply)
+                    concept = after_video._no_em_dash(after_video.extract_json_block(reply))
                     concept["backend"] = b_id
                     concept["model"] = model
                 except ValueError as exc:
@@ -3029,12 +3031,13 @@ def _make_handler(manager: JobManager):
                     video = after_video.get_tracked_video_detail(vid_id)
                     yt_key = voice_sync.resolve_provider_api_key("youtube", prefer_settings=True) or ""
                     stats = after_video.fetch_youtube_video_stats(video.get("youtube_id") or "", yt_key)
+                    after_video.update_video_title_if_shorthand(vid_id, stats.get("title") or "")
                     after_video.add_snapshot(
                         vid_id,
                         views=stats["views"],
                         likes=stats["likes"],
                         comments=stats["comments"],
-                        source="youtube_api",
+                        source=str(stats.get("source") or "youtube_api"),
                     )
                     detail = after_video.get_tracked_video_detail(vid_id)
                 except ValueError as exc:

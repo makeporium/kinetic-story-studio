@@ -1080,6 +1080,7 @@ async function saveSettings() {
     const saved = await res.json();
     if (!res.ok) throw new Error(saved.error || "Failed to save settings");
     state.settings = saved;
+    document.dispatchEvent(new CustomEvent("studio-settings-saved", { detail: saved }));
     state.ttsVoicesSelected.elevenlabs = saved.elevenlabs_voice_id || state.ttsVoicesSelected.elevenlabs;
     state.ttsVoicesSelected.aistudio = saved.gemini_tts_voice || state.ttsVoicesSelected.aistudio;
     setTtsProvider(saved.default_tts_provider || state.ttsProvider);

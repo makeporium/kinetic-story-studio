@@ -56,6 +56,7 @@ const avEl = {
   thumbGrade: document.getElementById("avThumbGrade"),
   thumbScrim: document.getElementById("avThumbScrim"),
   thumbScrimVal: document.getElementById("avThumbScrimVal"),
+  safeZoneChk: document.getElementById("avSafeZoneChk"),
   mobilePreviewChk: document.getElementById("avMobilePreviewChk"),
   thumbIncludeLogo: document.getElementById("avThumbIncludeLogo"),
   brandLogoNote: document.getElementById("avBrandLogoNote"),
@@ -348,17 +349,26 @@ async function generateThumbConcept() {
     avEl.thumbBadge.value = data.badge || "";
     avEl.thumbAccentWord.value = data.accent_word || "";
     avEl.thumbStat.value = data.stat_callout || "";
-    if (data.photo_query && avEl.photoQuery) {
-      avEl.photoQuery.value = data.photo_query;
-      searchArchivalPhotos(data.photo_query);
-    }
     avState.currentImagePrompt = data.image_prompt || "";
     if (data.image_prompt || data.visual_direction) {
       avEl.thumbPromptText.value = data.image_prompt || "";
       avEl.thumbVisualDir.textContent = data.visual_direction || "";
       avEl.thumbPromptWrap.hidden = false;
     }
-    showStatus(`Concept ready via ${data.model || data.backend}. Click "Render 3 Thumbnails" to build the PNGs!`, "ok", 6000);
+
+    const qPrimary = data.photo_query || (Array.isArray(data.photo_queries) ? data.photo_queries[0] : "") || "";
+    const qList = Array.isArray(data.photo_queries) ? data.photo_queries : [];
+    if (qPrimary || qList.length) {
+      if (avEl.photoQuery) avEl.photoQuery.value = qPrimary;
+      await searchArchivalPhotos(qPrimary, qList, { autoPickFirst: !avState.bgFilename });
+    }
+    // Automatically render all 3 thumbnails in the same click so user sees finished art immediately!
+    if (avEl.thumbHeadline.value.trim()) {
+      await renderThumbnails();
+      showStatus(`Concept + 3 thumbnails ready via ${data.model || data.backend}! Click any photo tile to swap backdrops.`, "ok", 6000);
+    } else {
+      showStatus(`Concept ready via ${data.model || data.backend}.`, "ok", 5000);
+    }
   } catch (err) {
     showStatus(`Thumbnail concept error: ${err.message}`, "error");
   } finally {
@@ -410,9 +420,10 @@ async function renderThumbnails() {
   }
 }
 
-async function searchArchivalPhotos(customQuery = "") {
+async function searchArchivalPhotos(customQuery = "", extraQueries = [], opts = {}) {
   const query = (customQuery || avEl.photoQuery?.value || "").trim();
-  if (!query) {
+  const qList = Array.isArray(extraQueries) ? extraQueries : [];
+  if (!query && !qList.length) {
     showStatus("Enter a search term like 'Samsung headquarters' or 'Amul'.", "warn", 3500);
     return;
   }
@@ -422,7 +433,7 @@ async function searchArchivalPhotos(customQuery = "") {
     const res = await fetch("/api/after-video/photo-search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, queries: qList }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Search failed");
@@ -436,14 +447,18 @@ async function searchArchivalPhotos(customQuery = "") {
       .map(
         (ph) => `
         <button type="button" class="av-photo-tile" data-photo-url="${esc(ph.image_url)}" data-photo-title="${esc(ph.title)}" title="${esc(ph.title)} — ${esc(ph.license)}">
-          <img src="${esc(ph.thumb_url)}" alt="${esc(ph.title)}" loading="lazy" />
+          <img src="${esc(ph.thumb_url)}" alt="" loading="lazy" />
           <span>${esc(ph.title)}</span>
         </button>`
       )
       .join("");
-    avEl.photoResults.querySelectorAll("[data-photo-url]").forEach((btn) => {
-      btn.addEventListener("click", () => selectArchivalPhoto(btn.dataset.photoUrl, btn.dataset.photoTitle, btn));
+    const tiles = [...avEl.photoResults.querySelectorAll("[data-photo-url]")];
+    tiles.forEach((btn) => {
+      btn.addEventListener("click", () => selectArchivalPhoto(btn.dataset.photoUrl, btn.dataset.photoTitle, btn, true));
     });
+    if (opts.autoPickFirst && tiles.length) {
+      await selectArchivalPhoto(tiles[0].dataset.photoUrl, tiles[0].dataset.photoTitle, tiles[0], false);
+    }
   } catch (err) {
     showStatus(`Photo search error: ${err.message}`, "error");
   } finally {
@@ -452,7 +467,7 @@ async function searchArchivalPhotos(customQuery = "") {
   }
 }
 
-async function selectArchivalPhoto(url, title, btnEl) {
+async function selectArchivalPhoto(url, title, btnEl, reRender = false) {
   showStatus(`Downloading "${title}" from Wikimedia…`, "info");
   try {
     const res = await fetch("/api/after-video/photo-download", {
@@ -467,7 +482,11 @@ async function selectArchivalPhoto(url, title, btnEl) {
     avEl.thumbBgClearBtn.hidden = false;
     avEl.photoResults.querySelectorAll(".av-photo-tile").forEach((b) => b.classList.remove("selected"));
     btnEl?.classList.add("selected");
-    showStatus(`Selected "${title}"! Click Render 3 Thumbnails to preview.`, "ok", 4500);
+    if (reRender && avEl.thumbHeadline.value.trim()) {
+      await renderThumbnails();
+    } else {
+      showStatus(`Selected "${title}"!`, "ok", 3500);
+    }
   } catch (err) {
     showStatus(`Photo download error: ${err.message}`, "error");
   }
@@ -1032,6 +1051,9 @@ function bindAfterVideo() {
   avEl.thumbScrim?.addEventListener("input", () => {
     if (avEl.thumbScrimVal) avEl.thumbScrimVal.textContent = `${Math.round(Number(avEl.thumbScrim.value) * 100)}%`;
   });
+  avEl.safeZoneChk?.addEventListener("change", () => {
+    avEl.thumbGrid.classList.toggle("show-safe-zone", avEl.safeZoneChk.checked);
+  });
   avEl.mobilePreviewChk?.addEventListener("change", () => {
     avEl.thumbGrid.classList.toggle("is-mobile-preview", avEl.mobilePreviewChk.checked);
   });
@@ -1102,6 +1124,9 @@ function bindAfterVideo() {
     } catch (err) {
       showStatus(`Add video error: ${err.message}`, "error");
     }
+  });
+  document.addEventListener("studio-settings-saved", () => {
+    if (!avEl.afterVideoShell.hidden) loadAfterVideoState();
   });
 }
 
