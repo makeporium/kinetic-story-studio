@@ -171,6 +171,18 @@
               </div>
               <div class="comp-beats" id="compBeatsList"></div>
             </div>
+            <div class="hook-box" id="hookBox">
+              <div class="hook-head">
+                <span class="hook-score" id="hookScore" hidden>Hook --</span>
+                <span class="field-caption hook-caption" id="hookCaption">Grade the first 3 seconds before you spend render time.</span>
+                <div class="comp-actions">
+                  <button type="button" class="link-btn" id="hookGradeBtn">Grade Hook</button>
+                  <button type="button" class="link-btn" id="hookRewriteBtn">AI Rewrites</button>
+                </div>
+              </div>
+              <ul class="hook-tips" id="hookTips" hidden></ul>
+              <div class="hook-rewrites" id="hookRewrites" hidden></div>
+            </div>
           </div>
         </div>
 
@@ -210,7 +222,7 @@
     </section>
 
     <!-- RIGHT: ALWAYS-ON STATUS BAR + STUDIO CHAT + LIVE TERMINAL -->
-    <aside class="console-pane" id="consolePane" data-layout="split" data-status="idle" aria-label="Status, Studio Chat, and Live Terminal">
+    <aside class="console-pane" id="consolePane" data-layout="chat" data-status="idle" aria-label="Status, Studio Chat, and Live Terminal">
       <div class="progress-rail"><div class="progress-fill" id="progressFill"></div></div>
 
       <div class="console-head">
@@ -221,8 +233,8 @@
 
         <div class="console-head-right">
           <div class="segmented dark-seg" id="rightTabSeg" role="group" aria-label="Workspace View">
-            <button type="button" class="seg-btn active" data-pane="split">Split</button>
-            <button type="button" class="seg-btn" data-pane="chat">Chat</button>
+            <button type="button" class="seg-btn active" data-pane="chat">Chat</button>
+            <button type="button" class="seg-btn" data-pane="split">Split</button>
             <button type="button" class="seg-btn" data-pane="terminal">
               <span class="live-dot" id="liveDot" hidden></span>
               Terminal
@@ -292,6 +304,8 @@
         </div>
       </div>
 
+      <div class="pane-resizer" id="paneResizer" role="separator" aria-orientation="horizontal" aria-label="Resize chat and terminal" tabindex="0" title="Drag to resize · double-click to reset"><span></span></div>
+
       <!-- DISPLAY 3: REAL-TIME LIVE TERMINAL LOGS & DELIVERABLES -->
       <div class="terminal-panel" id="terminalPane">
         <div class="terminal-wrap">
@@ -333,6 +347,23 @@
       </div>
 
       <div class="modal-body">
+        <div class="settings-section">
+          <div class="label-row">
+            <label>Channel</label>
+            <span class="field-meta">Used in SEO prompts and the thumbnail brand stamp</span>
+          </div>
+          <div class="settings-grid-2">
+            <div class="field-group">
+              <label for="setChannelName" class="sub-label">Channel name</label>
+              <input type="text" id="setChannelName" class="text-input" placeholder="e.g. The Margin Files" maxlength="60" />
+            </div>
+            <div class="field-group">
+              <label for="setBrandName" class="sub-label">Thumbnail brand text (up to 3 words, blank = use logo file)</label>
+              <input type="text" id="setBrandName" class="text-input" placeholder="e.g. THE MARGIN FILES" maxlength="60" />
+            </div>
+          </div>
+        </div>
+
         <div class="settings-section">
           <div class="label-row">
             <label for="setElevenKey">ElevenLabs API Key</label>
@@ -423,6 +454,28 @@
 
         <div class="settings-section">
           <div class="label-row">
+            <label for="setOauthClientId">YouTube Account (OAuth): Upload + Studio Analytics</label>
+            <span class="status-pill" id="oauthStatusPill">Not connected</span>
+          </div>
+          <div class="settings-grid-2">
+            <div class="field-group">
+              <label for="setOauthClientId" class="sub-label">OAuth Client ID (Desktop app)</label>
+              <input type="text" id="setOauthClientId" class="text-input" placeholder="…apps.googleusercontent.com" autocomplete="off" />
+            </div>
+            <div class="field-group">
+              <label for="setOauthSecret" class="sub-label">OAuth Client Secret</label>
+              <input type="password" id="setOauthSecret" class="text-input" placeholder="GOCSPX-… (leave blank to keep)" autocomplete="off" />
+            </div>
+          </div>
+          <div class="key-input-row">
+            <button type="button" class="btn-secondary dir-btn" id="oauthConnectBtn">Connect YouTube</button>
+            <button type="button" class="btn-secondary dir-btn" id="oauthDisconnectBtn" hidden>Disconnect</button>
+          </div>
+          <p class="field-caption">Google Cloud Console → enable <strong>YouTube Data API v3</strong> and <strong>YouTube Analytics API</strong> → Credentials → OAuth client ID → <em>Desktop app</em>. Unlocks direct upload, private Studio metrics (avg view duration, avg view %, engaged views) and the retention curve. Save first, then Connect.</p>
+        </div>
+
+        <div class="settings-section">
+          <div class="label-row">
             <label>Default Script Voiceover Generator</label>
             <span class="field-meta">You can also switch anytime in Voiceover or Studio Chat</span>
           </div>
@@ -459,6 +512,7 @@
         <button type="button" class="seg-btn active" data-av-tab="thumbnails" role="tab" aria-selected="true">1. Thumbnails</button>
         <button type="button" class="seg-btn" data-av-tab="seo" role="tab" aria-selected="false">2. SEO</button>
         <button type="button" class="seg-btn" data-av-tab="analytics" role="tab" aria-selected="false">3. Analytics</button>
+        <button type="button" class="seg-btn" data-av-tab="planner" role="tab" aria-selected="false">4. Planner</button>
       </nav>
 
       <div class="av-head-right">
@@ -478,7 +532,10 @@
             <span class="field-meta" id="avScriptMeta">0 words · shared across Thumbnails &amp; SEO</span>
           </div>
           <div class="av-shared-meta-inputs">
-            <input type="text" id="avChannelName" class="text-input av-mini-input" value="The Margin Files" placeholder="Channel name" />
+            <select id="avProjectSelect" class="av-mini-select av-project-select" aria-label="Linked project" title="Link this work to a rendered project (auto-fills script, format, chapters)">
+              <option value="">No project linked</option>
+            </select>
+            <input type="text" id="avChannelName" class="text-input av-mini-input" value="" placeholder="Channel name" />
             <select id="avLanguage" class="av-mini-select" aria-label="Video language">
               <option value="Hinglish">Hinglish</option>
               <option value="Hindi">Hindi</option>
@@ -646,7 +703,47 @@
           <div class="av-cta-group">
             <button type="button" class="btn-secondary" id="avSeoCopyAllBtn" disabled>Copy Full Pack (.txt)</button>
             <button type="button" class="btn-secondary" id="avSeoExportJsonBtn" disabled>Export JSON</button>
+            <button type="button" class="btn-secondary" id="avSeoEnglishBtn" title="Generate a second pack in English for wider search reach">+ English Variant</button>
             <button type="button" class="btn-primary" id="avSeoGenerateBtn">Generate SEO Pack (AI)</button>
+          </div>
+        </div>
+
+        <div class="av-card av-ship-card" id="avShipCard" hidden>
+          <div class="av-card-head">
+            <h2>Ship It</h2>
+            <span class="field-meta" id="avShipMeta">Linked project: —</span>
+          </div>
+          <div class="av-ship-grid">
+            <section class="av-ship-col">
+              <h3>A/B Test &amp; Compare</h3>
+              <p class="field-caption">Download the 3 thumbnails (JPEG, under 2 MB) and top 3 titles ready for YouTube Studio's Test &amp; Compare.</p>
+              <button type="button" class="btn-secondary av-compact-btn" id="avAbPackBtn">Download A/B Pack (.zip)</button>
+            </section>
+            <section class="av-ship-col">
+              <h3>Upload to YouTube</h3>
+              <div class="av-form-row-2">
+                <select id="avUpPrivacy" aria-label="Privacy">
+                  <option value="private" selected>Private</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="public">Public</option>
+                </select>
+                <input type="datetime-local" id="avUpPublishAt" class="text-input" title="Optional scheduled publish time (uploads as private until then)" />
+              </div>
+              <select id="avUpThumb" aria-label="Thumbnail to upload"></select>
+              <label class="av-checkbox-label"><input type="checkbox" id="avUpSynthetic" /> <span>Altered / synthetic content (realistic AI people or events)</span></label>
+              <button type="button" class="btn-primary av-compact-btn" id="avUploadBtn">Upload Video</button>
+              <p class="field-caption" id="avUploadStatus"></p>
+            </section>
+            <section class="av-ship-col">
+              <h3>Reels &amp; TikTok</h3>
+              <p class="field-caption">Re-renders the project with captions lifted out of each app's bottom overlay, plus a ready caption.</p>
+              <div class="av-chip-row">
+                <label class="av-checkbox-label"><input type="checkbox" id="avPlatReels" checked /> <span>Reels</span></label>
+                <label class="av-checkbox-label"><input type="checkbox" id="avPlatTiktok" checked /> <span>TikTok</span></label>
+              </div>
+              <button type="button" class="btn-secondary av-compact-btn" id="avPlatformBtn">Export Platform Cuts</button>
+              <div class="av-platform-out" id="avPlatformOut"></div>
+            </section>
           </div>
         </div>
 
@@ -657,6 +754,33 @@
         <div class="av-card av-history-strip" id="avSeoHistoryWrap" hidden>
           <h3>Saved SEO Packs</h3>
           <div class="av-history-list" id="avSeoHistoryList"></div>
+        </div>
+      </div>
+
+      <!-- TAB 4: PLANNER -->
+      <div class="av-pane" id="avPanePlanner" hidden>
+        <div class="av-grid-2">
+          <div class="av-card">
+            <div class="av-card-head">
+              <h2>Idea Queue</h2>
+              <button type="button" class="btn-secondary av-compact-btn" id="avIdeaSuggestBtn">✨ Suggest Ideas (AI)</button>
+            </div>
+            <form id="avIdeaForm" class="av-idea-form">
+              <input type="text" id="avIdeaTitle" class="text-input" placeholder="Next topic, e.g. Why Nokia lost to Apple" maxlength="120" required />
+              <input type="datetime-local" id="avIdeaPlanned" class="text-input" title="Planned publish time (optional)" />
+              <button type="submit" class="btn-primary av-compact-btn">Add</button>
+            </form>
+            <p class="field-caption" id="avIdeaDupNote"></p>
+            <div class="av-idea-list" id="avIdeaList"></div>
+          </div>
+          <div class="av-card">
+            <div class="av-card-head">
+              <h2>Next Upload Slot</h2>
+            </div>
+            <div class="av-slot" id="avNextSlot">Track a published video to get a schedule suggestion.</div>
+            <h3 style="margin-top:16px;">AI Suggestions</h3>
+            <div class="av-idea-suggest" id="avIdeaSuggestions"><p class="field-caption">Suggestions avoid every topic you've already made, tracked, or queued.</p></div>
+          </div>
         </div>
       </div>
 

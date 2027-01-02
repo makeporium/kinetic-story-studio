@@ -20,7 +20,7 @@ import random
 import re
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -50,11 +50,11 @@ THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
         "badge_bg": "#181412",
         "grid_color": (255, 212, 0, 14),
         "font_kind": "impact",
-        "default_tag": "THE MARGIN FILES",
+        "default_tag": "CASE FILE",
     },
     "margin_files": {
         "id": "margin_files",
-        "name": "The Margin Files (Noir Brass)",
+        "name": "Noir Brass Files",
         "bg_top": "#12141A",
         "bg_bottom": "#08090C",
         "accent": "#C5A059",
@@ -66,7 +66,7 @@ THUMBNAIL_PRESETS: dict[str, dict[str, Any]] = {
         "badge_bg": "#1B1E26",
         "grid_color": (197, 160, 89, 18),
         "font_kind": "serif",
-        "default_tag": "THE MARGIN FILES",
+        "default_tag": "CASE FILE",
     },
     "doc_contrast": {
         "id": "doc_contrast",
@@ -221,11 +221,54 @@ def open_db(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS after_video_retention (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id INTEGER NOT NULL,
+                points_json TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (video_id) REFERENCES after_video_videos(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS after_video_ideas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                notes TEXT,
+                status TEXT NOT NULL DEFAULT 'idea',
+                planned_at TEXT,
+                project_id TEXT,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        # Additive migrations: link every After Video record to its Projects/<id> folder
+        _ensure_columns(conn, "after_video_thumbnails", {
+            "project_id": "TEXT", "punchline": "TEXT", "chosen_variant": "TEXT",
+        })
+        _ensure_columns(conn, "after_video_seo", {"project_id": "TEXT"})
+        _ensure_columns(conn, "after_video_videos", {
+            "project_id": "TEXT", "seo_id": "INTEGER", "thumbnail_id": "INTEGER",
+            "thumbnail_variant": "TEXT", "title_angle": "TEXT", "template_id": "TEXT",
+        })
         conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
         yield conn
     finally:
         conn.close()
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, cols: dict[str, str]) -> None:
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, col_type in cols.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
 
 
 def _no_em_dash(val: Any) -> Any:
@@ -239,6 +282,40 @@ def _no_em_dash(val: Any) -> Any:
         return [_no_em_dash(x) for x in val]
     if isinstance(val, dict):
         return {k: _no_em_dash(v) for k, v in val.items()}
+    return val
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def fmt_ist(ts: str) -> str:
+    """Human IST timestamp for prompts and advice, e.g. '1 Jan 2027, 7:33 PM IST'."""
+    dt = _parse_iso(ts).astimezone(IST)
+    return f"{dt.day} {dt.strftime('%b %Y')}, {dt.strftime('%I:%M %p').lstrip('0')} IST"
+
+
+_UTC_TIME_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|AM|PM)?\s*(?:UTC|GMT|Z)\b")
+
+
+def utc_text_to_ist(val: Any) -> Any:
+    """Rewrite any '14:00 UTC' / '2 PM GMT' style clock times in AI text into IST (recursive over dicts/lists)."""
+    if isinstance(val, str):
+        def _conv(m: re.Match[str]) -> str:
+            h, mins, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+            if ampm == "pm" and h < 12:
+                h += 12
+            elif ampm == "am" and h == 12:
+                h = 0
+            if h > 23 or mins > 59:
+                return m.group(0)
+            total = (h * 60 + mins + 330) % (24 * 60)
+            ih, im = divmod(total, 60)
+            return f"{(ih % 12) or 12}:{im:02d} {'AM' if ih < 12 else 'PM'} IST"
+        return _UTC_TIME_RE.sub(_conv, val)
+    if isinstance(val, list):
+        return [utc_text_to_ist(x) for x in val]
+    if isinstance(val, dict):
+        return {k: utc_text_to_ist(v) for k, v in val.items()}
     return val
 
 
@@ -358,17 +435,66 @@ def _grade_photo(photo: Image.Image, preset: dict[str, Any], grade: str = "noir"
     return Image.fromarray(out, mode="RGB")
 
 
-def _crop_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+def _detect_faces(img: Image.Image) -> list[tuple[float, float, float]]:
+    """Return face centers + sizes as (cx, cy, size) fractions of the image, via OpenCV Haar cascade when installed."""
+    try:
+        import cv2  # optional dependency
+    except Exception:
+        return []
+    try:
+        small = img.convert("L")
+        scale = 640.0 / max(small.size)
+        if scale < 1.0:
+            small = small.resize((max(1, int(small.width * scale)), max(1, int(small.height * scale))))
+        arr = np.asarray(small, dtype=np.uint8)
+        cascade = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+        min_side = max(24, int(min(arr.shape) * 0.06))
+        faces = cascade.detectMultiScale(arr, scaleFactor=1.12, minNeighbors=6, minSize=(min_side, min_side))
+        sw, sh = small.size
+        return [((x + fw / 2) / sw, (y + fh / 2) / sh, max(fw / sw, fh / sh)) for (x, y, fw, fh) in faces]
+    except Exception:
+        return []
+
+
+def _focus_point(img: Image.Image) -> tuple[float, float]:
+    """Pick the crop focus: largest detected face, else the centroid of visual detail (edge energy) with a mild center bias."""
+    faces = _detect_faces(img)
+    if faces:
+        cx, cy, size = max(faces, key=lambda f: f[2])
+        # Keep a little headroom above the face so the crop never slices through the forehead
+        return cx, max(0.0, cy - size * 0.15)
+    g = img.convert("L")
+    g.thumbnail((256, 256))
+    arr = np.asarray(g, dtype=np.float32)
+    if arr.size == 0 or min(arr.shape) < 8:
+        return 0.5, 0.42
+    energy = np.abs(np.diff(arr, axis=1))[:-1, :] + np.abs(np.diff(arr, axis=0))[:, :-1]
+    h, w = energy.shape
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    weights = energy * np.exp(-(xx * xx + yy * yy) * 0.9)
+    total = float(weights.sum())
+    if total <= 1e-6:
+        return 0.5, 0.42
+    fx = float((weights.sum(axis=0) * np.arange(w)).sum() / total) / max(1, w - 1)
+    fy = float((weights.sum(axis=1) * np.arange(h)).sum() / total) / max(1, h - 1)
+    return fx, fy
+
+
+def _crop_cover(img: Image.Image, target_w: int, target_h: int, focus: tuple[float, float] | None = None) -> Image.Image:
+    """Cover-crop to the target ratio, centering the window on the detected subject instead of the raw center."""
     pw, ph = img.size
     target_ratio = target_w / max(1, target_h)
     src_ratio = pw / max(1, ph)
+    fx, fy = focus if focus is not None else _focus_point(img)
     if src_ratio > target_ratio:
         new_w = int(ph * target_ratio)
-        left = (pw - new_w) // 2
+        left = int(min(max(0, fx * pw - new_w / 2), pw - new_w))
         img = img.crop((left, 0, left + new_w, ph))
     else:
         new_h = int(pw / target_ratio)
-        top_y = max(0, int((ph - new_h) * 0.32))  # slightly favor upper-middle subjects/faces
+        # Subjects read best slightly above center of the frame
+        top_y = int(min(max(0, fy * ph - new_h * 0.42), ph - new_h))
         img = img.crop((0, top_y, pw, top_y + new_h))
     return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
@@ -482,15 +608,24 @@ def _draw_bg_canvas(
     return base
 
 
-def _paste_brand_logo(canvas: Image.Image, x: int, y: int, box_size: int) -> None:
+def _paste_brand_logo(canvas: Image.Image, x: int, y: int, box_size: int) -> bool:
     if not BRAND_LOGO_PATH.is_file():
-        return
+        return False
     try:
         logo = Image.open(BRAND_LOGO_PATH).convert("RGBA")
         logo.thumbnail((box_size, box_size), Image.Resampling.LANCZOS)
         canvas.alpha_composite(logo, (x, y))
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _draw_brand(canvas: Image.Image, x: int, y: int, width: int, brand_name: str, accent_rgb: tuple[int, int, int]) -> None:
+    """Stamp the channel brand: the stacked brand text when set in Settings, else the logo file (skipped if neither)."""
+    if brand_name.strip():
+        _draw_stacked_brand_mark(canvas, x=x, y=y, width=width, brand_name=brand_name, accent_rgb=accent_rgb)
+        return
+    _paste_brand_logo(canvas, x, y, int(width * 0.9))
 
 
 def _fit_headline_font(
@@ -584,10 +719,10 @@ def _draw_accented_lines(
     return cur_y
 
 
-def _draw_stacked_brand_mark(canvas: Image.Image, x: int, y: int, width: int, brand_name: str = "THE MARGIN FILES", accent_rgb: tuple[int, int, int] = (197, 160, 89)) -> None:
-    """Compact stacked brand lockup (like THE / MARGIN / FILES) for top-left editorial placement."""
+def _draw_stacked_brand_mark(canvas: Image.Image, x: int, y: int, width: int, brand_name: str = "", accent_rgb: tuple[int, int, int] = (197, 160, 89)) -> None:
+    """Compact stacked brand lockup (up to 3 words, one per line) for top-left editorial placement."""
     draw = ImageDraw.Draw(canvas)
-    words = [w.upper() for w in (brand_name or "THE MARGIN FILES").split() if w.strip()][:3]
+    words = [w.upper() for w in (brand_name or "").split() if w.strip()][:3]
     if not words:
         return
     sz = max(20, int(width * 0.25))
@@ -773,6 +908,7 @@ def _draw_red_brush_banner(
     text_rgb: tuple[int, int, int] = (255, 212, 0),
     angle_deg: float = -2.0,
     seed: int = 91,
+    max_font: int | None = None,
 ) -> int:
     """Render a distressed rough-edged red brush-stroke banner with bold yellow Impact punchline text."""
     clean = (text or "").strip().upper()
@@ -781,6 +917,8 @@ def _draw_red_brush_banner(
     rng = random.Random(seed)
     tmp_draw = ImageDraw.Draw(canvas)
     font_sz = max(44, int(max_width * 0.145))
+    if max_font:
+        font_sz = max(34, min(font_sz, int(max_font)))
     font = _load_font("impact", font_sz, bold=True)
     while font_sz > 34:
         bb = tmp_draw.textbbox((0, 0), clean, font=font)
@@ -846,6 +984,10 @@ def _split_headline_punch(headline: str, punchline: str = "") -> tuple[str, str]
     return " ".join(words[:split_at]), " ".join(words[split_at:])
 
 
+def _norm_word(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (word or "").lower())
+
+
 def _draw_outlined_text_lines(
     draw: ImageDraw.ImageDraw,
     lines: list[str],
@@ -855,17 +997,121 @@ def _draw_outlined_text_lines(
     lh: int,
     fill_rgb: tuple[int, int, int],
     center_w: int | None = None,
+    accent_word: str = "",
+    accent_rgb: tuple[int, int, int] | None = None,
 ) -> int:
+    """Draw heavy-outlined Impact lines; words matching accent_word are filled with accent_rgb."""
     cur_y = y
     sw = max(2, int(font.size * 0.045))
+    acc_norm = _norm_word(accent_word)
     for ln in lines:
         bb = draw.textbbox((0, 0), ln, font=font)
         lw = bb[2] - bb[0]
         lx = ((center_w - lw) // 2 - bb[0]) if center_w is not None else (x - bb[0])
-        draw.text((lx + 4, cur_y + 6 - bb[1]), ln, font=font, fill=(0, 0, 0, 220), stroke_width=sw, stroke_fill=(0, 0, 0, 220))
-        draw.text((lx, cur_y - bb[1]), ln, font=font, fill=(*fill_rgb, 255), stroke_width=max(1, sw // 2), stroke_fill=(0, 0, 0, 200))
+        words = ln.split(" ")
+        if not acc_norm or accent_rgb is None or not any(_norm_word(wd) == acc_norm for wd in words):
+            draw.text((lx + 4, cur_y + 6 - bb[1]), ln, font=font, fill=(0, 0, 0, 220), stroke_width=sw, stroke_fill=(0, 0, 0, 220))
+            draw.text((lx, cur_y - bb[1]), ln, font=font, fill=(*fill_rgb, 255), stroke_width=max(1, sw // 2), stroke_fill=(0, 0, 0, 200))
+        else:
+            cx = float(lx)
+            for idx, wd in enumerate(words):
+                col = accent_rgb if _norm_word(wd) == acc_norm else fill_rgb
+                draw.text((cx + 4, cur_y + 6 - bb[1]), wd, font=font, fill=(0, 0, 0, 220), stroke_width=sw, stroke_fill=(0, 0, 0, 220))
+                draw.text((cx, cur_y - bb[1]), wd, font=font, fill=(*col, 255), stroke_width=max(1, sw // 2), stroke_fill=(0, 0, 0, 200))
+                cx += draw.textlength(wd + (" " if idx < len(words) - 1 else ""), font=font)
         cur_y += lh
     return cur_y
+
+
+def _draw_text_stack(
+    canvas: Image.Image,
+    *,
+    top: int,
+    x: int,
+    width: int,
+    centered: bool,
+    setup_txt: str,
+    punch_txt: str,
+    badge: str,
+    subline: str,
+    accent_word: str,
+    setup_px: int,
+    max_bottom: int,
+    red_rgb: tuple[int, int, int],
+    yellow_rgb: tuple[int, int, int],
+    seed: int,
+    banner_angle: float,
+    banner_gap: int,
+) -> int:
+    """Lay out badge -> setup -> punch banner -> subline as one stack that always fits above max_bottom.
+
+    Each attempt draws on a scratch layer and measures the real painted bbox; the stack shrinks (and drops the
+    optional subline first) until it fits, so long headlines never spill off the canvas.
+    """
+    w, h = canvas.size
+    attempts = [(sc, True) for sc in (1.0, 0.93, 0.86)] + [(sc, False) for sc in (1.0, 0.93, 0.86, 0.79, 0.72, 0.66, 0.6)]
+    if not subline.strip():
+        attempts = [(sc, False) for sc in (1.0, 0.93, 0.86, 0.79, 0.72, 0.66, 0.6)]
+    layer: Image.Image | None = None
+    bottom = top
+    for scale, with_sub in attempts:
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        cur_y = top
+        center_w = w if centered else None
+        if badge.strip():
+            b_font = _load_font("impact", max(20, int(setup_px * 0.30 * scale)), bold=True)
+            b_pad_x, b_pad_y = max(10, int(b_font.size * 0.45)), max(5, int(b_font.size * 0.22))
+            box = _draw_pill_text(
+                draw, badge.strip().upper(), b_font, x, cur_y, b_pad_x, b_pad_y,
+                fill_bg=(*yellow_rgb, 250), fill_fg=(12, 12, 14, 255), radius=6,
+                center_x_in=center_w,
+            )
+            cur_y = box[3] + max(8, int(setup_px * 0.16 * scale))
+        setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(setup_px * scale), width, 2)
+        cur_y = _draw_outlined_text_lines(
+            draw, s_lines, x, cur_y, setup_font, int(s_sz * 1.12), (255, 255, 255),
+            center_w=center_w, accent_word=accent_word, accent_rgb=yellow_rgb,
+        )
+        if punch_txt:
+            cur_y = _draw_red_brush_banner(
+                layer, punch_txt,
+                center_xy=((w // 2) if centered else (x + width // 2), cur_y + int(banner_gap * scale)),
+                max_width=width, banner_rgb=red_rgb, text_rgb=yellow_rgb,
+                angle_deg=banner_angle, seed=seed, max_font=int(setup_px * 1.02 * scale),
+            )
+            draw = ImageDraw.Draw(layer)
+        if with_sub:
+            sub_font = _load_font("sans", max(18, int(setup_px * 0.32 * scale)), bold=True)
+            sub_lines = _wrap_text(draw, _no_em_dash(subline.strip()), sub_font, width, max_lines=2)
+            cur_y += max(8, int(setup_px * 0.14 * scale))
+            for ln in sub_lines:
+                bb = draw.textbbox((0, 0), ln, font=sub_font)
+                lx = ((w - (bb[2] - bb[0])) // 2 - bb[0]) if centered else (x - bb[0])
+                draw.text((lx + 2, cur_y + 3 - bb[1]), ln, font=sub_font, fill=(0, 0, 0, 210))
+                draw.text((lx, cur_y - bb[1]), ln, font=sub_font, fill=(238, 232, 220, 255))
+                cur_y += int(sub_font.size * 1.22)
+        painted = layer.getbbox()
+        bottom = painted[3] if painted else cur_y
+        if bottom <= max_bottom:
+            break
+    if layer is not None:
+        canvas.alpha_composite(layer)
+    return bottom
+
+
+def _hero_photo(bg_path: Path, w: int, h: int, preset: dict[str, Any], grade: str) -> Image.Image:
+    with Image.open(bg_path) as src:
+        photo = _grade_photo(_crop_cover(src.convert("RGB"), w, h), preset, grade=grade)
+    photo = ImageEnhance.Contrast(photo).enhance(1.10)
+    return ImageEnhance.Color(photo).enhance(1.18).convert("RGBA")
+
+
+THUMBNAIL_VARIANTS = [
+    ("viral", "A · Viral Conflict"),
+    ("dossier", "B · Torn Dossier"),
+    ("impact", "C · High-CTR Poster"),
+]
 
 
 def render_thumbnail_variants(
@@ -882,6 +1128,7 @@ def render_thumbnail_variants(
     include_logo: bool = True,
     photo_grade: str = "color",
     scrim_strength: float = 0.42,
+    brand_name: str = "",
 ) -> list[dict[str, str]]:
     ensure_dirs()
     preset = THUMBNAIL_PRESETS.get(preset_id) or THUMBNAIL_PRESETS["viral_doc"]
@@ -897,137 +1144,63 @@ def render_thumbnail_variants(
     clean_headline = _no_em_dash((headline or "THE UNTOLD STORY").strip()).upper()
     clean_punch = _no_em_dash((punchline or "").strip()).upper()
     clean_stat = _no_em_dash((stat_callout or "").strip()).upper()[:14]
-    clean_badge = _no_em_dash((badge or preset["default_tag"]).strip()).upper()[:28]
+    clean_badge = _no_em_dash((badge or "").strip()).upper()[:28]
+    clean_sub = _no_em_dash((subline or "").strip())[:90]
+    brand = (brand_name or "").strip()
 
     setup_txt, punch_txt = _split_headline_punch(clean_headline, clean_punch)
     has_photo = bool(bg_path and bg_path.is_file())
     # Keep photos rich & vibrant by default in viral style (unless user explicitly picks bw/noir)
     eff_grade = photo_grade if photo_grade in ("color", "bw", "noir") else "color"
+    stack_common = dict(
+        setup_txt=setup_txt, punch_txt=punch_txt, badge=clean_badge, subline=clean_sub,
+        accent_word=accent_word, red_rgb=red_rgb, yellow_rgb=yellow_rgb,
+    )
 
     batch_id = uuid.uuid4().hex[:8]
-    variants = [
-        ("viral", "A · Viral Conflict"),
-        ("dossier", "B · Torn Dossier"),
-        ("impact", "C · High-CTR Poster"),
-    ]
     out: list[dict[str, str]] = []
 
-    for v_idx, (v_key, v_label) in enumerate(variants):
+    for v_key, v_label in THUMBNAIL_VARIANTS:
         pad_x = int(w * 0.065)
         max_tw = w - pad_x * 2
 
         if v_key == "viral":
-            # Pic 2 signature viral composition:
-            # Vibrant hero photo upper zone + stacked brand mark + tilted kraft $1.50 tag + yellow burst rays
-            # + jagged torn-paper black divider + curved red arrow + giant white Impact setup + yellow-on-red brush punchline!
-            canvas = _draw_bg_canvas(
-                size=size, preset=preset, bg_path=bg_path,
-                seed=11 + v_idx * 17, with_chart=not has_photo,
-                photo_grade=eff_grade, scrim_strength=min(0.45, scrim_strength),
-            )
-            # Warm punch boost on hero photo
-            if has_photo:
-                canvas = ImageEnhance.Contrast(canvas.convert("RGB")).enhance(1.12).convert("RGBA")
-                canvas = ImageEnhance.Color(canvas.convert("RGB")).enhance(1.15).convert("RGBA")
-
+            # Hero photo in the upper zone + brand mark + tilted kraft stat tag + torn-paper black panel
+            # + curved red arrow + white Impact setup + yellow-on-red brush punchline
+            split_y = int(h * (0.49 if is_vert else 0.44))
+            canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=19 if is_vert else 23, with_chart=not has_photo)
+            if has_photo and bg_path is not None:
+                # Crop to the VISIBLE region above the tear so the hero subject is never hidden under the panel
+                canvas.alpha_composite(_hero_photo(bg_path, w, split_y + (30 if is_vert else 160), preset, eff_grade), (0, 0))
             if include_logo:
-                _draw_stacked_brand_mark(
-                    canvas,
-                    x=int(w * 0.055),
-                    y=int(h * (0.125 if is_vert else 0.055)),
-                    width=int(w * (0.20 if is_vert else 0.11)),
-                    brand_name="THE MARGIN FILES",
-                    accent_rgb=accent_rgb,
-                )
+                _draw_brand(canvas, int(w * (0.055 if is_vert else 0.04)), int(h * (0.125 if is_vert else 0.055)),
+                            int(w * (0.20 if is_vert else 0.11)), brand, accent_rgb)
+            _draw_torn_paper_panel(canvas, split_y + (0 if is_vert else 44), w, h, seed=19 if is_vert else 23, angle_px=-28 if is_vert else -70)
+
+            if clean_stat:
+                tag_cx, tag_cy = int(w * 0.72), int(h * (0.24 if is_vert else 0.21))
+                tag_w = int(w * (0.34 if is_vert else 0.22))
+                _draw_kraft_stat_tag(canvas, clean_stat, center_xy=(tag_cx, tag_cy), target_w=tag_w,
+                                     angle_deg=-7.0 if is_vert else -6.5, with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb)
+                if is_vert:
+                    _draw_curved_red_arrow(canvas, p0=(int(w * 0.56), split_y + 10), ctrl=(int(w * 0.48), int(h * 0.40)),
+                                           p2=(tag_cx - int(tag_w * 0.14), tag_cy + int(tag_w * 0.31)), color=(232, 24, 24), width=18)
+                else:
+                    _draw_curved_red_arrow(canvas, p0=(int(w * 0.56), split_y + 38), ctrl=(int(w * 0.54), int(h * 0.36)),
+                                           p2=(tag_cx - int(tag_w * 0.22), tag_cy + int(tag_w * 0.30)), color=(232, 24, 24), width=14)
 
             if is_vert:
-                split_y = int(h * 0.49)
-                # Crop photo specifically to the VISIBLE top region so the hero subject is never hidden below the tear!
-                canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=19, with_chart=not has_photo)
-                if has_photo and bg_path is not None:
-                    top_photo = _grade_photo(_crop_cover(Image.open(bg_path), w, split_y + 30), preset, grade=eff_grade)
-                    top_photo = ImageEnhance.Contrast(top_photo).enhance(1.10)
-                    top_photo = ImageEnhance.Color(top_photo).enhance(1.18)
-                    canvas.alpha_composite(top_photo.convert("RGBA"), (0, 0))
-                if include_logo:
-                    _draw_stacked_brand_mark(canvas, x=int(w * 0.055), y=int(h * 0.125), width=int(w * 0.20), brand_name="THE MARGIN FILES", accent_rgb=accent_rgb)
-                _draw_torn_paper_panel(canvas, split_y, w, h, seed=19, angle_px=-28)
-                draw = ImageDraw.Draw(canvas)
-
-                if clean_stat:
-                    tag_cx, tag_cy = int(w * 0.72), int(h * 0.24)
-                    tag_w = int(w * 0.34)
-                    _draw_kraft_stat_tag(
-                        canvas, clean_stat,
-                        center_xy=(tag_cx, tag_cy),
-                        target_w=tag_w, angle_deg=-7.0,
-                        with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb,
-                    )
-                    _draw_curved_red_arrow(
-                        canvas,
-                        p0=(int(w * 0.56), split_y + 10),
-                        ctrl=(int(w * 0.48), int(h * 0.40)),
-                        p2=(tag_cx - int(tag_w * 0.14), tag_cy + int(tag_w * 0.31)),
-                        color=(232, 24, 24), width=18,
-                    )
-
-                setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * 0.125), int(max_tw * 0.96), 2)
-                s_lh = int(s_sz * 1.12)
-                cur_y = split_y + int(h * 0.032)
-                end_s = _draw_outlined_text_lines(draw, s_lines, pad_x, cur_y, setup_font, s_lh, (255, 255, 255), center_w=w)
-                if punch_txt:
-                    _draw_red_brush_banner(
-                        canvas, punch_txt,
-                        center_xy=(w // 2, end_s + int(h * 0.068)),
-                        max_width=int(max_tw * 0.98),
-                        banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-1.8, seed=41,
-                    )
+                _draw_text_stack(canvas, top=split_y + int(h * 0.032), x=pad_x, width=int(max_tw * 0.96), centered=True,
+                                 setup_px=int(w * 0.125), max_bottom=int(h * 0.94), seed=41, banner_angle=-1.8,
+                                 banner_gap=int(h * 0.068), **stack_common)
             else:
-                # Widescreen 16:9 viral Pic 2 layout: hero photo framed cleanly in upper-left/top, torn black panel right-bottom!
-                split_y = int(h * 0.44)
-                canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=23, with_chart=not has_photo)
-                if has_photo and bg_path is not None:
-                    top_photo = _grade_photo(_crop_cover(Image.open(bg_path), w, split_y + 160), preset, grade=eff_grade)
-                    top_photo = ImageEnhance.Contrast(top_photo).enhance(1.10)
-                    top_photo = ImageEnhance.Color(top_photo).enhance(1.18)
-                    canvas.alpha_composite(top_photo.convert("RGBA"), (0, 0))
-                if include_logo:
-                    _draw_stacked_brand_mark(canvas, x=int(w * 0.04), y=int(h * 0.055), width=int(w * 0.11), brand_name="THE MARGIN FILES", accent_rgb=accent_rgb)
-                _draw_torn_paper_panel(canvas, split_y + 44, w, h, seed=23, angle_px=-70)
-                draw = ImageDraw.Draw(canvas)
-
-                if clean_stat:
-                    tag_cx, tag_cy = int(w * 0.72), int(h * 0.21)
-                    tag_w = int(w * 0.22)
-                    _draw_kraft_stat_tag(
-                        canvas, clean_stat,
-                        center_xy=(tag_cx, tag_cy),
-                        target_w=tag_w, angle_deg=-6.5,
-                        with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb,
-                    )
-                    _draw_curved_red_arrow(
-                        canvas,
-                        p0=(int(w * 0.56), split_y + 38),
-                        ctrl=(int(w * 0.54), int(h * 0.36)),
-                        p2=(tag_cx - int(tag_w * 0.22), tag_cy + int(tag_w * 0.30)),
-                        color=(232, 24, 24), width=14,
-                    )
-
                 text_x = int(w * 0.44)
-                text_w = w - text_x - int(w * 0.04)
-                setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * 0.068), text_w, 2)
-                s_lh = int(s_sz * 1.12)
-                end_s = _draw_outlined_text_lines(draw, s_lines, text_x, split_y + 46, setup_font, s_lh, (255, 255, 255), center_w=None)
-                if punch_txt:
-                    _draw_red_brush_banner(
-                        canvas, punch_txt,
-                        center_xy=(text_x + text_w // 2, end_s + int(h * 0.11)),
-                        max_width=text_w,
-                        banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.0, seed=47,
-                    )
+                _draw_text_stack(canvas, top=split_y + 46, x=text_x, width=w - text_x - int(w * 0.04), centered=False,
+                                 setup_px=int(w * 0.068), max_bottom=h - 14, seed=47, banner_angle=-2.0,
+                                 banner_gap=int(h * 0.11), **stack_common)
 
         elif v_key == "dossier":
-            # Dramatic archival plate with kraft stat stamp + torn divider + Impact punch headline
+            # Dramatic archival plate with kraft stat stamp + corner brackets + Impact punch headline
             canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=None, seed=31, with_chart=False)
             draw = ImageDraw.Draw(canvas)
             if is_vert:
@@ -1038,12 +1211,13 @@ def render_thumbnail_variants(
             else:
                 fw0, fy0 = int(w * 0.05), int(h * 0.11)
                 fw1, fy1 = int(w * 0.52), h - int(h * 0.11)
-                text_top = int(h * 0.22)
+                text_top = int(h * 0.16)
                 text_x, text_w = int(w * 0.56), int(w * 0.40)
 
             win_w, win_h = max(100, fw1 - fw0), max(100, fy1 - fy0)
             if has_photo and bg_path is not None:
-                plate = _grade_photo(_crop_cover(Image.open(bg_path), win_w, win_h), preset, grade=eff_grade).convert("RGBA")
+                with Image.open(bg_path) as src:
+                    plate = _grade_photo(_crop_cover(src.convert("RGB"), win_w, win_h), preset, grade=eff_grade).convert("RGBA")
             else:
                 plate = _draw_bg_canvas((win_w, win_h), preset, bg_path=None, seed=99, with_chart=True)
             canvas.alpha_composite(plate, (fw0, fy0))
@@ -1051,70 +1225,31 @@ def render_thumbnail_variants(
             _draw_corner_brackets(draw, (fw0 - 12, fy0 - 12, fw1 + 12, fy1 + 12), 28, 4, (*yellow_rgb, 240))
 
             if clean_stat:
-                _draw_kraft_stat_tag(
-                    canvas, clean_stat,
-                    center_xy=(fw1 - int(win_w * 0.16), fy0 + int(win_h * 0.04)),
-                    target_w=int(min(w, h) * 0.28), angle_deg=6.5,
-                    with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=61,
-                )
-
+                _draw_kraft_stat_tag(canvas, clean_stat, center_xy=(fw1 - int(win_w * 0.16), fy0 + int(win_h * 0.04)),
+                                     target_w=int(min(w, h) * 0.28), angle_deg=6.5, with_rays=True,
+                                     red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=61)
             if include_logo:
-                _draw_stacked_brand_mark(
-                    canvas,
-                    x=fw0 + 18,
-                    y=fy0 + 18,
-                    width=int(w * (0.16 if is_vert else 0.10)),
-                    brand_name="THE MARGIN FILES",
-                    accent_rgb=accent_rgb,
-                )
+                _draw_brand(canvas, fw0 + 18, fy0 + 18, int(w * (0.16 if is_vert else 0.10)), brand, accent_rgb)
 
-            setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(text_w * 0.165), text_w, 2)
-            end_s = _draw_outlined_text_lines(draw, s_lines, text_x, text_top, setup_font, int(s_sz * 1.12), (255, 255, 255), center_w=(w if is_vert else None))
-            if punch_txt:
-                _draw_red_brush_banner(
-                    canvas, punch_txt,
-                    center_xy=((w // 2) if is_vert else (text_x + text_w // 2), end_s + int(h * (0.068 if is_vert else 0.11))),
-                    max_width=text_w,
-                    banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.0, seed=77,
-                )
+            _draw_text_stack(canvas, top=text_top, x=text_x, width=text_w, centered=is_vert,
+                             setup_px=int(text_w * 0.165), max_bottom=int(h * 0.94) if is_vert else h - 14,
+                             seed=77, banner_angle=-2.0, banner_gap=int(h * (0.068 if is_vert else 0.11)), **stack_common)
 
         else:
             # High-CTR Bold Impact Poster: zoomed dramatic visual + red marker swipe + giant yellow/white Impact text
-            canvas = _draw_bg_canvas(
-                size=size, preset=preset, bg_path=bg_path,
-                seed=73, with_chart=not has_photo,
-                photo_grade=eff_grade, scrim_strength=max(0.46, scrim_strength),
-            )
+            canvas = _draw_bg_canvas(size=size, preset=preset, bg_path=bg_path, seed=73, with_chart=not has_photo,
+                                     photo_grade=eff_grade, scrim_strength=max(0.46, scrim_strength))
             if include_logo:
-                _draw_stacked_brand_mark(
-                    canvas,
-                    x=int(w * 0.055),
-                    y=int(h * (0.125 if is_vert else 0.055)),
-                    width=int(w * (0.18 if is_vert else 0.10)),
-                    brand_name="THE MARGIN FILES",
-                    accent_rgb=accent_rgb,
-                )
-
-            draw = ImageDraw.Draw(canvas)
+                _draw_brand(canvas, int(w * 0.055), int(h * (0.125 if is_vert else 0.055)),
+                            int(w * (0.18 if is_vert else 0.10)), brand, accent_rgb)
             if clean_stat:
-                _draw_kraft_stat_tag(
-                    canvas, clean_stat,
-                    center_xy=(int(w * (0.72 if is_vert else 0.80)), int(h * (0.24 if is_vert else 0.20))),
-                    target_w=int(min(w, h) * 0.29), angle_deg=-6.0,
-                    with_rays=True, red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=83,
-                )
-
-            setup_font, s_lines, s_sz = _fit_headline_font(draw, setup_txt, "impact", int(w * (0.132 if is_vert else 0.088)), int(max_tw * 0.96), 2)
-            s_lh = int(s_sz * 1.12)
-            block_top = int(h * (0.46 if is_vert else 0.44))
-            end_s = _draw_outlined_text_lines(draw, s_lines, pad_x, block_top, setup_font, s_lh, (255, 255, 255), center_w=w)
-            if punch_txt:
-                _draw_red_brush_banner(
-                    canvas, punch_txt,
-                    center_xy=(w // 2, end_s + int(h * (0.072 if is_vert else 0.115))),
-                    max_width=int(max_tw * 0.96),
-                    banner_rgb=red_rgb, text_rgb=yellow_rgb, angle_deg=-2.2, seed=89,
-                )
+                _draw_kraft_stat_tag(canvas, clean_stat,
+                                     center_xy=(int(w * (0.72 if is_vert else 0.80)), int(h * (0.24 if is_vert else 0.20))),
+                                     target_w=int(min(w, h) * 0.29), angle_deg=-6.0, with_rays=True,
+                                     red_rgb=red_rgb, yellow_rgb=yellow_rgb, seed=83)
+            _draw_text_stack(canvas, top=int(h * (0.46 if is_vert else 0.40)), x=pad_x, width=int(max_tw * 0.96), centered=True,
+                             setup_px=int(w * (0.132 if is_vert else 0.088)), max_bottom=int(h * 0.94) if is_vert else h - 14,
+                             seed=89, banner_angle=-2.2, banner_gap=int(h * (0.072 if is_vert else 0.115)), **stack_common)
 
         fname = f"thumb_{batch_id}_{v_key}_{ratio.replace(':', 'x')}.png"
         fpath = THUMBS_DIR / fname
@@ -1143,6 +1278,8 @@ def save_thumbnail_record(
     image_prompt: str,
     files: list[dict[str, Any]],
     script: str,
+    punchline: str = "",
+    project_id: str = "",
 ) -> dict[str, Any]:
     now = _utc_now()
     with open_db() as conn:
@@ -1150,13 +1287,14 @@ def save_thumbnail_record(
             """
             INSERT INTO after_video_thumbnails (
                 headline, subline, badge, accent_word, stat_callout,
-                preset_id, aspect_ratio, image_prompt, files_json, script_excerpt, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preset_id, aspect_ratio, image_prompt, files_json, script_excerpt, created_at,
+                punchline, project_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 headline, subline, badge, accent_word, stat_callout,
                 preset_id, aspect_ratio, image_prompt, json.dumps(files),
-                (script or "")[:240], now,
+                (script or "")[:240], now, punchline, project_id or None,
             ),
         )
         conn.commit()
@@ -1164,6 +1302,7 @@ def save_thumbnail_record(
     return {
         "id": rec_id,
         "headline": headline,
+        "punchline": punchline,
         "subline": subline,
         "badge": badge,
         "accent_word": accent_word,
@@ -1173,7 +1312,60 @@ def save_thumbnail_record(
         "image_prompt": image_prompt,
         "files": files,
         "script_excerpt": (script or "")[:240],
+        "project_id": project_id or None,
+        "chosen_variant": None,
         "created_at": now,
+    }
+
+
+def choose_thumbnail_variant(thumbnail_id: int, variant_key: str) -> dict[str, Any]:
+    """Mark which of the 3 layouts was actually used, so layout rotation and channel learnings can track it."""
+    keys = {k for k, _ in THUMBNAIL_VARIANTS}
+    if variant_key not in keys:
+        raise ValueError(f"Unknown thumbnail variant '{variant_key}'.")
+    with open_db() as conn:
+        cur = conn.execute("UPDATE after_video_thumbnails SET chosen_variant = ? WHERE id = ?", (variant_key, thumbnail_id))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ValueError("Thumbnail set not found.")
+    return {"id": thumbnail_id, "chosen_variant": variant_key}
+
+
+def thumbnail_variant_usage() -> dict[str, int]:
+    with open_db() as conn:
+        rows = conn.execute(
+            "SELECT chosen_variant, COUNT(*) AS n FROM after_video_thumbnails WHERE chosen_variant IS NOT NULL GROUP BY chosen_variant"
+        ).fetchall()
+    usage = {k: 0 for k, _ in THUMBNAIL_VARIANTS}
+    for r in rows:
+        usage[r["chosen_variant"]] = int(r["n"])
+    return usage
+
+
+def get_thumbnail_record(thumbnail_id: int) -> dict[str, Any] | None:
+    with open_db() as conn:
+        r = conn.execute("SELECT * FROM after_video_thumbnails WHERE id = ?", (thumbnail_id,)).fetchone()
+    return _thumb_row(r) if r else None
+
+
+def _thumb_row(r: sqlite3.Row) -> dict[str, Any]:
+    keys = r.keys()
+    return {
+        "id": r["id"],
+        "headline": r["headline"],
+        "punchline": r["punchline"] if "punchline" in keys else "",
+        "subline": r["subline"],
+        "badge": r["badge"],
+        "accent_word": r["accent_word"],
+        "stat_callout": r["stat_callout"],
+        "preset_id": r["preset_id"],
+        "aspect_ratio": r["aspect_ratio"],
+        "image_prompt": r["image_prompt"],
+        "files": json.loads(r["files_json"]),
+        "script_excerpt": r["script_excerpt"],
+        "project_id": r["project_id"] if "project_id" in keys else None,
+        "chosen_variant": r["chosen_variant"] if "chosen_variant" in keys else None,
+        "created_at": r["created_at"],
     }
 
 
@@ -1382,19 +1574,37 @@ def extract_json_block(text: str) -> dict[str, Any]:
     return parsed
 
 
-def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio: str, style_name: str) -> str:
+def build_thumbnail_concept_prompt(
+    script: str,
+    channel_name: str,
+    aspect_ratio: str,
+    style_name: str,
+    seo_title: str = "",
+    learnings: str = "",
+) -> str:
+    title_rule = (
+        f"- The video title will be: \"{seo_title}\". Thumbnail text must ADD what the title leaves out "
+        "(the stakes, the number, the emotion). Never repeat more than one meaningful word from the title.\n"
+        if seo_title.strip()
+        else ""
+    )
+    learn_block = f"\nWhat has worked on this channel so far (real tracked data):\n{learnings.strip()}\n" if learnings.strip() else ""
     return (
         "You are a viral YouTube documentary thumbnail director (think bold high-CTR drama: vivid foreground product/object, "
         "expressive human conflict/tension, tilted cardboard price/stat sticker, torn-paper divider, white Impact setup line, "
         "and bright yellow punchline over a distressed red brush banner).\n"
-        f"Channel: {channel_name or 'The Margin Files'}\n"
+        f"Channel: {channel_name or 'this channel'}\n"
         f"Aspect ratio: {aspect_ratio}\n"
-        f"Visual style preset: {style_name}\n\n"
+        f"Visual style preset: {style_name}\n"
+        f"{learn_block}\n"
         "Rules:\n"
         "- headline: Short 2 to 4 word WHITE setup line (UPPERCASE), e.g. 'HOT DOG PRICE RAISED...' or 'COSTCO REFUSED TO RAISE'\n"
         "- punchline: Short 2 to 3 word YELLOW-ON-RED payoff line (UPPERCASE), e.g. 'CEO THREATENED!' or '$1.50 FOREVER!'\n"
-        "- subline: Optional 4 to 7 word hook (DO NOT repeat stat_callout or headline).\n"
-        "- stat_callout: Sharpest single number/price/year from script (e.g. '$1.50' or '1938').\n"
+        "- subline: Optional 4 to 7 word hook drawn under the banner (DO NOT repeat stat_callout or headline).\n"
+        "- badge: 1 to 2 word kicker drawn as a small yellow label above the headline.\n"
+        "- accent_word: ONE word that appears in the headline, highlighted in yellow.\n"
+        "- stat_callout: Sharpest single number/price/year from script (e.g. '$1.50' or '1938'). Must appear in the script.\n"
+        f"{title_rule}"
         "- photo_queries: 3 concrete Wikipedia photo searches prioritizing the ACTUAL PRODUCT/HERO OBJECT and PEOPLE (e.g. ['Costco hot dog', 'James Sinegal', 'Costco wholesale']) - NOT just a generic building parking lot.\n"
         "- image_prompt: One dramatic, photorealistic, high-contrast scene prompt written like a viral business documentary thumbnail: expressive human tension/reaction + glossy close-up hero object in the foreground + deep dark blurred background + clean space for headline text (NO text, NO letters, NO watermarks in the image itself).\n"
         "- NEVER use em dashes or en dashes anywhere in any field. Use commas, periods, or simple hyphens (-) only.\n\n"
@@ -1405,7 +1615,7 @@ def build_thumbnail_concept_prompt(script: str, channel_name: str, aspect_ratio:
         '  "punchline": "2 to 3 word punchline for red brush banner (UPPERCASE)",\n'
         '  "subline": "Short 4 to 7 word curiosity hook",\n'
         '  "badge": "1 to 2 word kicker (e.g. CASE FILE, ORIGIN STORY)",\n'
-        '  "accent_word": "Single shock word",\n'
+        '  "accent_word": "Single shock word from the headline",\n'
         '  "stat_callout": "Single price/year/stat (e.g. $1.50 or 1938)",\n'
         '  "photo_query": "Best hero-object or person Wikipedia search term",\n'
         '  "photo_queries": ["Hero Object", "Founder / Person", "Company / Scene"],\n'
@@ -1423,8 +1633,148 @@ BANNED_HASHTAGS = {
     "hinglish", "hindi", "english", "video", "youtube", "facts",
 }
 
+# Words nobody types into YouTube search; a tag containing one is wasted budget.
+# ("in hindi" stays allowed: "samsung story in hindi" is a real query.)
+JUNK_TAG_TOKENS = {
+    "hinglish", "fyp", "foryou", "foryoupage", "ytshorts", "viral", "viralshorts",
+    "trending", "subscribe", "shortsfeed", "explorepage",
+}
+JUNK_TAG_EXACT = {"shorts", "short", "youtube shorts", "short video", "video", "youtube"}
 
-def build_seo_prompt(script: str, channel_name: str, language: str, format_type: str) -> str:
+_TITLE_STOPWORDS = {
+    "the", "and", "for", "why", "how", "what", "who", "was", "are", "his", "her", "its", "this", "that", "with", "from",
+    "your", "you", "did", "does", "not", "but", "has", "had", "into", "their", "they", "them", "real", "story",
+    "ki", "ke", "ka", "hai", "hain", "mein", "se", "ne", "ko", "aur", "par", "kyun", "kaise", "kya", "tha", "thi",
+    "the", "one", "own", "ever", "just", "all",
+}
+_CURIOSITY_WORDS = {
+    "why", "how", "secret", "real", "reason", "never", "truth", "hidden", "nobody", "actually", "vs", "but",
+    "kyun", "kaise", "raaz", "sach", "asli", "kabhi", "lekin",
+}
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) >= 3 and t not in _TITLE_STOPWORDS}
+
+
+def _norm_number(tok: str) -> str:
+    raw = tok.replace("$", "").replace(",", "").replace("%", "").strip()
+    if "." in raw:
+        raw = raw.rstrip("0").rstrip(".")
+    return raw
+
+
+def extract_claim_numbers(text: str) -> set[str]:
+    """Numbers that read as factual claims (prices, years, counts >= 10). Skips clock times, chapter stamps, and list markers."""
+    out: set[str] = set()
+    for m in re.finditer(r"(?<![\w:.])\$?\d[\d,]*(?:\.\d+)?%?(?![\w:])", text or ""):
+        tok = m.group(0)
+        norm = _norm_number(tok)
+        if not norm:
+            continue
+        try:
+            if float(norm) < 10 and "$" not in tok and "." not in tok:
+                continue
+        except ValueError:
+            continue
+        out.add(norm)
+    return out
+
+
+_SPOKEN_MONEY = re.compile(
+    r"\b(\d+)\s*(?:dollars?|usd|rupees?|rupaye|rupaiye|rs\.?|euros?|pounds?)\s*(?:and\s+|aur\s+)?(\d{1,2})\s*(?:cents?|paise|paisa)\b",
+    re.IGNORECASE,
+)
+
+
+def _spoken_numbers(text: str) -> str:
+    """Voiceover scripts spell prices out ('1 dollar 50 cents'); rewrite them as decimals so '$1.50' counts as grounded."""
+    return _SPOKEN_MONEY.sub(lambda m: f" {m.group(1)}.{int(m.group(2)):02d} ", text or "")
+
+
+def ungrounded_numbers(text: str, script: str) -> list[str]:
+    script_nums = extract_claim_numbers(_spoken_numbers(script))
+    return sorted(n for n in extract_claim_numbers(text) if n not in script_nums)
+
+
+def _title_similarity(a: str, b: str) -> float:
+    ta, tb = _content_tokens(a), _content_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def opening_text(script: str, words: list[dict[str, Any]] | None = None, seconds: float = 3.0) -> str:
+    """The first ~3 seconds of narration: from word timings when available, else the first 9 words."""
+    if words:
+        spoken = [str(w.get("word") or "") for w in words if float(w.get("start") or 0.0) < seconds]
+        if spoken:
+            return " ".join(spoken)
+    return " ".join((script or "").split()[:9])
+
+
+def score_title(
+    title: str,
+    *,
+    primary_kw: str,
+    script: str,
+    format_type: str,
+    prior_titles: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic 0-100 packaging score so the AI's own pick is checked against fixed rules."""
+    t = (title or "").strip()
+    notes: list[str] = []
+    score = 0
+    is_short = format_type != "long"
+    lo, hi = (25, 60) if is_short else (40, 65)
+    if lo <= len(t) <= hi:
+        score += 20
+    else:
+        notes.append(f"{len(t)} chars (aim {lo}-{hi})")
+    visible = 40 if is_short else 35
+    kw_tokens = [x for x in re.findall(r"[a-z0-9]+", (primary_kw or "").lower()) if len(x) >= 3]
+    if not kw_tokens or any(x in t[:visible].lower() for x in kw_tokens):
+        score += 25
+    else:
+        notes.append(f"keyword not in first {visible} chars")
+    opening = " ".join((script or "").split()[:25])
+    if _content_tokens(t) & _content_tokens(opening):
+        score += 15
+    else:
+        notes.append("no overlap with the opening line")
+    bad_nums = ungrounded_numbers(t, script)
+    if not bad_nums:
+        score += 15
+    else:
+        notes.append(f"number not in script: {', '.join(bad_nums)}")
+    low_t = t.lower()
+    if re.search(r"\d", t) or "?" in t or any(re.search(rf"\b{w}\b", low_t) for w in _CURIOSITY_WORDS):
+        score += 10
+    else:
+        notes.append("no number, question, or curiosity word")
+    dup = max((_title_similarity(t, p) for p in (prior_titles or [])), default=0.0)
+    if dup < 0.55:
+        score += 10
+    else:
+        notes.append("too similar to a title you already used")
+    letters = [c for c in t if c.isalpha()]
+    if not letters or sum(1 for c in letters if c.isupper()) / len(letters) < 0.5:
+        score += 5
+    else:
+        notes.append("mostly CAPS")
+    return {"score": score, "notes": notes}
+
+
+def build_seo_prompt(
+    script: str,
+    channel_name: str,
+    language: str,
+    format_type: str,
+    *,
+    learnings: str = "",
+    prior_titles: list[str] | None = None,
+    chapters_text: str = "",
+) -> str:
     fmt_label = "YouTube Short (9:16 vertical, <= 180s)" if format_type == "short" else "YouTube Long-form Video (16:9)"
     lang_clean = (language or "Hinglish").strip()
     script_rule = (
@@ -1433,44 +1783,65 @@ def build_seo_prompt(script: str, channel_name: str, language: str, format_type:
         if lang_clean.lower() == "hinglish"
         else f"STRICT SCRIPT RULE: Write consistently in {lang_clean} without randomly switching writing scripts."
     )
+    title_window = (
+        "Shorts feed truncates titles at about 40 characters on mobile: the keyword AND the hook must land in the first 40. Target 30-60 chars."
+        if format_type == "short"
+        else "Place the primary keyword in the FIRST 35 characters. Target 45-65 chars so search results never truncate the hook."
+    )
+    prior_block = (
+        "\nTitles already used on this channel (do NOT produce near-duplicates of these):\n"
+        + "\n".join(f"- {t}" for t in (prior_titles or [])[:10])
+        + "\n"
+        if prior_titles
+        else ""
+    )
+    learn_block = f"\nWhat has performed on this channel so far (real tracked data, use it to choose angles):\n{learnings.strip()}\n" if learnings.strip() else ""
+    chapter_rule = (
+        "9. CHAPTERS: The description MUST include this chapter list verbatim after the takeaways:\n" + chapters_text.strip() + "\n"
+        if chapters_text.strip()
+        else ""
+    )
     return (
         "You are a senior YouTube packaging & growth strategist (following Paddy Galloway / modern YouTube Studio best practices).\n"
         "Generate an industry-ready, upload-ready YouTube metadata pack strictly grounded in the script. "
-        "NEVER invent statistics, dates, or claims missing from the script. Avoid clickbait and spam.\n\n"
-        f"Channel: {channel_name or 'The Margin Files'}\n"
+        "NEVER invent statistics, dates, prices, or claims missing from the script: every number you write must appear in the script. Avoid clickbait and spam.\n\n"
+        f"Channel: {channel_name or 'this channel'}\n"
         f"Primary language: {lang_clean}\n"
-        f"Format: {fmt_label}\n\n"
+        f"Format: {fmt_label}\n"
+        f"{learn_block}{prior_block}\n"
         "CRITICAL MODERN YOUTUBE RULES:\n"
         "1. NO JUNK HASHTAGS: NEVER use #Shorts, #YTShorts, #viral, #trending, #fyp, #Hinglish, #Hindi, #English, or #explore. "
-        "YouTube auto-classifies vertical videos as Shorts — generic hashtags dilute entity targeting and waste top clickable slots. "
-        "Give EXACTLY 3 to 4 laser-targeted entity/niche hashtags (e.g. #Samsung #BusinessCaseStudy #TheMarginFiles).\n"
-        "2. FRONT-LOAD TITLES: Place the primary brand/topic keyword in the FIRST 35 characters of every title so mobile viewers see it before truncation. "
-        "Target 42–60 chars max per title. Prefer bilingual/English-anchored searchable framing when the audience searches in English (e.g. 'Samsung Used to Sell Noodles?! (1938)').\n"
-        "3. ABOVE-THE-FOLD DESCRIPTION: Do NOT just paste the opening sentence of the script word-for-word. "
-        "Lines 1–2 (first ~140 chars) must combine the primary keyword + key entities + a sharp curiosity summary.\n"
-        "4. TAG BUDGET: Fill 380–480 characters (out of 500 max) with real searchable phrases, founder/brand names, transliteration variants, and niche queries (e.g. 'how samsung started', 'samsung business story', 'brand origin documentary').\n"
+        "YouTube auto-classifies vertical videos as Shorts, so generic hashtags dilute entity targeting and waste top clickable slots. "
+        "Give EXACTLY 3 to 4 laser-targeted entity/niche hashtags (e.g. #Samsung #BusinessCaseStudy).\n"
+        f"2. FRONT-LOAD TITLES: {title_window} "
+        "Prefer bilingual/English-anchored searchable framing when the audience searches in English (e.g. 'Samsung Used to Sell Noodles?! (1938)').\n"
+        "3. ABOVE-THE-FOLD DESCRIPTION (highest priority): Do NOT paste the opening sentence of the script. "
+        "Lines 1-2 (first ~140 chars) must combine the primary keyword + key entities + a sharp curiosity summary. This matters far more than tags.\n"
+        "4. TAGS (low weight on YouTube, keep them clean): 200-400 characters of real searchable phrases, founder/brand names, and transliteration variants "
+        "(e.g. 'how samsung started', 'samsung ki kahani'). NEVER put the words 'Hinglish', 'viral', 'trending', 'shorts', or 'fyp' in any tag.\n"
         "5. PINNED COMMENT: Give a sharp insight or binary/3-choice question naming real next companies/topics (beats generic 'did you know?').\n"
         "6. PLAYLIST: Name an editorial series playlist (e.g. 'Company Origin Stories'), not generic clickbait.\n"
         f"7. {script_rule}\n"
-        "8. NO EM DASHES: NEVER use em dashes or en dashes anywhere in titles, description, comments, or notes. Use periods, commas, or standard hyphens (-) only.\n\n"
+        "8. NO EM DASHES: NEVER use em dashes or en dashes anywhere in titles, description, comments, or notes. Use periods, commas, or standard hyphens (-) only.\n"
+        f"{chapter_rule}\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema:\n"
         "```json\n"
         "{\n"
         '  "primary_keyword": "Main entity/search phrase (2-4 words)",\n'
         '  "secondary_entities": ["Entity 1", "Entity 2", "Year or product"],\n'
         '  "title_options": [\n'
-        '    {"title": "Option 1 (42-60 chars, keyword front-loaded)", "angle": "Shock Contrast"},\n'
+        '    {"title": "Option 1 (keyword front-loaded)", "angle": "Shock Contrast"},\n'
         '    {"title": "Option 2", "angle": "Search / How-To"},\n'
         '    {"title": "Option 3", "angle": "Curiosity Gap"},\n'
         '    {"title": "Option 4", "angle": "Number / Year Hook"},\n'
         '    {"title": "Option 5", "angle": "Bilingual Hook"}\n'
         "  ],\n"
         '  "titles": ["same 5 titles as strings"],\n'
-        '  "recommended_title": "Best title from title_options (keyword in first 35 chars)",\n'
+        '  "recommended_title": "Best title from title_options",\n'
         '  "recommended_reason": "1 sharp sentence on CTR + search intent",\n'
         '  "description": "Search-optimized first 2 lines, concise bullet takeaways strictly from script, subtle follow CTA, and ONLY the 3-4 niche hashtags at the very end",\n'
         '  "hashtags": ["#EntityTag", "#NicheTag", "#ChannelTag"],\n'
-        '  "tags": ["high-intent query 1", "query 2", "... aim for ~380-480 chars total"],\n'
+        '  "tags": ["high-intent query 1", "query 2", "... aim for ~200-400 chars total"],\n'
         '  "pinned_comment": "Sharp insight + 2-3 choice question for viewers",\n'
         '  "category": "Exact YouTube category (e.g. Education, News & Politics, Science & Technology)",\n'
         '  "language": "Hindi (closest YouTube Studio option for Hinglish) or English",\n'
@@ -1478,40 +1849,139 @@ def build_seo_prompt(script: str, channel_name: str, language: str, format_type:
         '  "made_for_kids": false,\n'
         '  "altered_content_note": "Honest Yes/No guidance for YouTube Studio altered/synthetic content checkbox",\n'
         '  "best_upload_time_ist": "Suggested IST upload window + audience reasoning",\n'
-        '  "cover_text": "2 to 4 word thumbnail/cover hook complementing (not repeating) the title",\n'
-        '  "hook_note": "1-sentence packaging check on whether the first spoken line pairs cleanly with the title"\n'
+        '  "cover_text": "2 to 4 word thumbnail/cover hook complementing (not repeating) the title"\n'
         "}\n"
         "```\n\n"
         f"Script:\n{script.strip()[:8000]}"
     )
 
 
-def _compute_seo_audit(pack: dict[str, Any], language: str, removed_junk_tags: list[str]) -> dict[str, Any]:
+def _is_junk_tag(tag: str) -> bool:
+    low = tag.strip().lower()
+    if low in JUNK_TAG_EXACT:
+        return True
+    return any(tok in JUNK_TAG_TOKENS for tok in re.findall(r"[a-z0-9]+", low))
+
+
+def _compute_seo_audit(
+    pack: dict[str, Any],
+    language: str,
+    removed_junk_tags: list[str],
+    *,
+    script: str = "",
+    format_type: str = "short",
+    prior_titles: list[str] | None = None,
+    opening: str = "",
+    removed_tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Weighted checks that the AI is NOT self-grading: grounding, hook match, duplicates, truncation, chapters."""
     rec_title = str(pack.get("recommended_title") or "").strip()
     primary_kw = str(pack.get("primary_keyword") or "").strip().lower()
     desc = str(pack.get("description") or "").strip()
     hashtags = pack.get("hashtags") or []
     tags_len = int(pack.get("tags_char_count") or 0)
+    is_short = format_type != "long"
 
-    # Check whether primary keyword token appears in the first 35 chars of the title
     kw_tokens = [t for t in re.findall(r"[a-z0-9]+", primary_kw) if len(t) >= 3]
-    head_35 = rec_title[:35].lower()
-    frontloaded = any(t in head_35 for t in kw_tokens) if kw_tokens else True
+    visible = 40 if is_short else 35
+    frontloaded = any(t in rec_title[:visible].lower() for t in kw_tokens) if kw_tokens else True
+    lo, hi = (25, 60) if is_short else (40, 65)
 
-    # Check for leaked Devanagari inside Roman Hinglish
     leaked_deva = False
     if (language or "").lower() == "hinglish":
-        leaked_deva = bool(re.search(r"[\u0900-\u097f]", f"{rec_title} {desc} {pack.get('pinned_comment', '')}"))
+        leaked_deva = bool(re.search(r"[ऀ-ॿ]", f"{rec_title} {desc} {pack.get('pinned_comment', '')}"))
 
-    checks = [
-        {"label": "Title length (38–62 chars)", "ok": 35 <= len(rec_title) <= 65, "detail": f"{len(rec_title)} chars"},
-        {"label": "Keyword in first 35 chars", "ok": frontloaded, "detail": primary_kw or "—"},
-        {"label": "Zero spam hashtags (#Shorts/#viral)", "ok": len(removed_junk_tags) == 0 and 2 <= len(hashtags) <= 5, "detail": f"{len(hashtags)} focused tags" + (f" (removed {', '.join(removed_junk_tags)})" if removed_junk_tags else "")},
-        {"label": "Consistent writing script", "ok": not leaked_deva, "detail": "Clean Roman Hinglish" if not leaked_deva else "Found stray Devanagari chars"},
-        {"label": "Tag budget utilized", "ok": tags_len >= 280, "detail": f"{tags_len}/500 chars"},
+    claim_text = " ".join([rec_title, desc, str(pack.get("pinned_comment") or ""), str(pack.get("cover_text") or "")])
+    bad_nums = ungrounded_numbers(claim_text, script) if script.strip() else []
+
+    open_txt = opening or " ".join(script.split()[:25])
+    hook_overlap = _content_tokens(rec_title) & _content_tokens(open_txt)
+
+    dup_of = ""
+    best_sim = 0.0
+    for p in prior_titles or []:
+        sim = _title_similarity(rec_title, p)
+        if sim > best_sim:
+            best_sim, dup_of = sim, p
+
+    fold = desc[:140].lower()
+    fold_has_kw = any(t in fold for t in kw_tokens) if kw_tokens else True
+    script_head = re.sub(r"\W+", " ", " ".join(script.split()[:12]).lower()).strip()
+    desc_head = re.sub(r"\W+", " ", " ".join(desc.split()[:12]).lower()).strip()
+    fold_copied = bool(script_head) and desc_head == script_head
+
+    chapter_lines = re.findall(r"(?m)^\s*\d{1,2}:\d{2}(?::\d{2})?\s+\S", desc)
+
+    checks: list[dict[str, Any]] = [
+        {"label": f"Title length ({lo}-{hi} chars)", "weight": 10, "ok": lo <= len(rec_title) <= hi, "detail": f"{len(rec_title)} chars"},
+        {"label": f"Keyword visible in first {visible} chars" + (" (Shorts feed cut)" if is_short else ""), "weight": 20, "ok": frontloaded,
+         "detail": f"'{rec_title[:visible]}'"},
+        {"label": "Title matches the opening line", "weight": 15, "ok": bool(hook_overlap),
+         "detail": ("shared: " + ", ".join(sorted(hook_overlap)[:4])) if hook_overlap else f"opening: '{open_txt[:60]}'"},
+        {"label": "Every number is in the script", "weight": 20, "ok": not bad_nums,
+         "detail": "all grounded" if not bad_nums else "not in script: " + ", ".join(bad_nums)},
+        {"label": "Not a repeat of a past title", "weight": 10, "ok": best_sim < 0.55,
+         "detail": f"closest: '{dup_of}' ({int(best_sim * 100)}% overlap)" if dup_of else "no prior titles"},
+        {"label": "Keyword above the description fold", "weight": 10, "ok": fold_has_kw and not fold_copied,
+         "detail": "copied from script opening" if fold_copied else ("keyword in first 140 chars" if fold_has_kw else "keyword missing from first 140 chars")},
+        {"label": "3-4 focused hashtags", "weight": 5, "ok": len(removed_junk_tags) == 0 and 2 <= len(hashtags) <= 5,
+         "detail": f"{len(hashtags)} tags" + (f" (removed {', '.join(removed_junk_tags)})" if removed_junk_tags else "")},
+        {"label": "Consistent writing script", "weight": 5, "ok": not leaked_deva, "detail": "clean" if not leaked_deva else "stray Devanagari chars"},
+        {"label": "Clean tags (no junk words)", "weight": 5, "ok": 150 <= tags_len <= 500,
+         "detail": f"{tags_len}/500 chars" + (f", dropped {len(removed_tags or [])} junk" if removed_tags else "")},
     ]
-    score = int(round(sum(1 for c in checks if c["ok"]) / len(checks) * 100))
+    if not is_short:
+        checks.append({"label": "Chapters (0:00 + 3 or more)", "weight": 10, "ok": len(chapter_lines) >= 3,
+                       "detail": f"{len(chapter_lines)} chapter lines"})
+    total_w = sum(c["weight"] for c in checks)
+    score = int(round(sum(c["weight"] for c in checks if c["ok"]) / max(1, total_w) * 100))
     return {"score": score, "checks": checks}
+
+
+def _insert_chapters(desc: str, chapters_text: str) -> str:
+    if not chapters_text.strip() or re.search(r"(?m)^\s*0:00\s+\S", desc):
+        return desc
+    lines = desc.rstrip().splitlines()
+    tail: list[str] = []
+    while lines and lines[-1].strip() and all(w.startswith("#") for w in lines[-1].split()):
+        tail.insert(0, lines.pop())
+    body = "\n".join(lines).rstrip()
+    block = "Chapters:\n" + chapters_text.strip()
+    return body + "\n\n" + block + ("\n\n" + "\n".join(tail) if tail else "")
+
+
+def prior_titles_for(project_id: str = "", script: str = "") -> list[str]:
+    """Titles already used on the channel (tracked videos + other videos' SEO picks), excluding this same video."""
+
+    def _script_key(text: str) -> str:
+        # Punctuation-insensitive fingerprint so a pasted script ("…") matches the project brief ("..")
+        return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower())[:14])
+
+    key = _script_key(script)
+    titles: list[str] = []
+    own: set[str] = set()
+    with open_db() as conn:
+        for r in conn.execute("SELECT recommended_title, project_id, script_excerpt, pack_json FROM after_video_seo ORDER BY id DESC LIMIT 60").fetchall():
+            if (project_id and r["project_id"] == project_id) or (key and _script_key(r["script_excerpt"]) == key):
+                own.add(str(r["recommended_title"]).strip().lower())
+                try:
+                    own.update(str(t).strip().lower() for t in json.loads(r["pack_json"]).get("titles") or [])
+                except Exception:
+                    pass
+                continue
+            titles.append(r["recommended_title"])
+        for r in conn.execute("SELECT title, project_id FROM after_video_videos ORDER BY id DESC LIMIT 60").fetchall():
+            if (project_id and r["project_id"] == project_id) or str(r["title"]).strip().lower() in own:
+                continue
+            titles.append(r["title"])
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in titles:
+        key = (t or "").strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(t.strip())
+    return out
 
 
 def save_seo_pack(
@@ -1523,6 +1993,10 @@ def save_seo_pack(
     script: str,
     backend: str,
     model: str,
+    project_id: str = "",
+    chapters_text: str = "",
+    opening: str = "",
+    prior_titles: list[str] | None = None,
 ) -> dict[str, Any]:
     # Strip junk/noise hashtags (#Shorts, #viral, #Hinglish, etc.) deterministically
     raw_ht = pack.get("hashtags") or []
@@ -1548,12 +2022,13 @@ def save_seo_pack(
     desc = str(pack.get("description") or "")
     for bad in removed_junk:
         desc = re.sub(rf"(?<!\w){re.escape(bad)}\b\s*", "", desc, flags=re.IGNORECASE)
-    # Remove trailing hashtag line if it drifted and normalize cleanly
     desc = re.sub(r"[ \t]+\n", "\n", desc).strip()
     if pack["hashtags"]:
         # Ensure clean hashtag footer matches filtered hashtags
         lines = [ln for ln in desc.splitlines() if not (ln.strip() and all(w.startswith("#") for w in ln.strip().split()))]
         desc = "\n".join(lines).rstrip() + "\n\n" + " ".join(pack["hashtags"])
+    if format_type == "long" and chapters_text:
+        desc = _insert_chapters(desc, chapters_text)
     pack["description"] = desc
 
     # Normalize title_options <-> titles
@@ -1565,25 +2040,61 @@ def save_seo_pack(
         pack["titles"] = titles_list
         pack["title_options"] = [{"title": t, "angle": "Option"} for t in titles_list]
 
-    # Enforce 500-char YouTube tag limit cleanly
+    # Drop junk tags, dedupe case-insensitively, and enforce the 500-char YouTube limit
     raw_tags = pack.get("tags") or []
     if isinstance(raw_tags, str):
         raw_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
     clean_tags: list[str] = []
+    removed_tags: list[str] = []
+    seen_tags: set[str] = set()
     used = 0
     for t in raw_tags:
-        s = str(t).strip()
+        s = str(t).strip().strip("#")
         if not s:
+            continue
+        if _is_junk_tag(s):
+            removed_tags.append(s)
+            continue
+        if s.lower() in seen_tags:
             continue
         add_len = len(s) + (2 if clean_tags else 0)
         if used + add_len <= 495:
             clean_tags.append(s)
+            seen_tags.add(s.lower())
             used += add_len
     pack["tags"] = clean_tags
     pack["tags_csv"] = ", ".join(clean_tags)
     pack["tags_char_count"] = len(pack["tags_csv"])
-    pack = _no_em_dash(pack)
-    pack["seo_audit"] = _compute_seo_audit(pack, language, removed_junk)
+    pack["removed_tags"] = removed_tags
+    pack.pop("hook_note", None)
+    pack = utc_text_to_ist(_no_em_dash(pack))
+
+    # Rank every title option with fixed rules, independent of the AI's own pick
+    priors = prior_titles if prior_titles is not None else prior_titles_for(project_id, script)
+    ranking = []
+    for opt in pack.get("title_options") or []:
+        t = str(opt.get("title") or "").strip()
+        if not t:
+            continue
+        sc = score_title(t, primary_kw=str(pack.get("primary_keyword") or ""), script=script, format_type=format_type, prior_titles=priors)
+        ranking.append({"title": t, "angle": str(opt.get("angle") or ""), **sc})
+    ranking.sort(key=lambda r: r["score"], reverse=True)
+    pack["title_ranking"] = ranking
+    ai_pick = str(pack.get("recommended_title") or "").strip()
+    if ranking:
+        pack["rule_pick"] = ranking[0]["title"]
+        ai_score = next((r["score"] for r in ranking if r["title"].lower() == ai_pick.lower()), None)
+        if not ai_pick or ai_score is None:
+            pack["recommended_title"] = ranking[0]["title"]
+        elif ranking[0]["score"] - ai_score >= 15:
+            pack["pick_conflict"] = f"AI picked a title scoring {ai_score}; '{ranking[0]['title']}' scores {ranking[0]['score']}."
+        rec = next((r for r in ranking if r["title"].lower() == str(pack["recommended_title"]).lower()), ranking[0])
+        pack["recommended_angle"] = rec["angle"]
+
+    pack["seo_audit"] = _compute_seo_audit(
+        pack, language, removed_junk,
+        script=script, format_type=format_type, prior_titles=priors, opening=opening, removed_tags=removed_tags,
+    )
 
     rec_title = str(pack.get("recommended_title") or (pack.get("titles") or ["Untitled"])[0]).strip()
     now = _utc_now()
@@ -1592,12 +2103,12 @@ def save_seo_pack(
             """
             INSERT INTO after_video_seo (
                 recommended_title, channel_name, language, format_type,
-                script_excerpt, pack_json, backend, model, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                script_excerpt, pack_json, backend, model, created_at, project_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec_title, channel_name, language, format_type,
-                (script or "")[:240], json.dumps(pack), backend, model, now,
+                (script or "")[:240], json.dumps(pack), backend, model, now, project_id or None,
             ),
         )
         conn.commit()
@@ -1608,11 +2119,59 @@ def save_seo_pack(
         "channel_name": channel_name,
         "language": language,
         "format_type": format_type,
+        "project_id": project_id or None,
         "pack": pack,
         "backend": backend,
         "model": model,
         "created_at": now,
     }
+
+
+def get_seo_record(seo_id: int) -> dict[str, Any] | None:
+    with open_db() as conn:
+        r = conn.execute("SELECT * FROM after_video_seo WHERE id = ?", (seo_id,)).fetchone()
+    return _seo_row(r) if r else None
+
+
+def latest_seo_for_project(project_id: str) -> dict[str, Any] | None:
+    if not project_id:
+        return None
+    with open_db() as conn:
+        r = conn.execute("SELECT * FROM after_video_seo WHERE project_id = ? ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+    return _seo_row(r) if r else None
+
+
+def latest_thumbnail_for_project(project_id: str) -> dict[str, Any] | None:
+    if not project_id:
+        return None
+    with open_db() as conn:
+        r = conn.execute("SELECT * FROM after_video_thumbnails WHERE project_id = ? ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+    return _thumb_row(r) if r else None
+
+
+def _seo_row(r: sqlite3.Row) -> dict[str, Any]:
+    keys = r.keys()
+    return {
+        "id": r["id"],
+        "recommended_title": r["recommended_title"],
+        "channel_name": r["channel_name"],
+        "language": r["language"],
+        "format_type": r["format_type"],
+        "script_excerpt": r["script_excerpt"],
+        "project_id": r["project_id"] if "project_id" in keys else None,
+        "pack": json.loads(r["pack_json"]),
+        "backend": r["backend"],
+        "model": r["model"],
+        "created_at": r["created_at"],
+    }
+
+
+def thumbnail_title_overlap(title: str, headline: str, punchline: str = "") -> dict[str, Any]:
+    """Flag thumbnails that repeat the title instead of adding information to it."""
+    shared = _content_tokens(title) & _content_tokens(f"{headline} {punchline}")
+    thumb_tokens = _content_tokens(f"{headline} {punchline}")
+    ratio = len(shared) / max(1, len(thumb_tokens))
+    return {"shared": sorted(shared), "ratio": round(ratio, 2), "repeats_title": ratio >= 0.5 and len(shared) >= 2}
 
 
 def resolve_youtube_id(raw: str) -> str:
@@ -1695,6 +2254,7 @@ def add_tracked_video(
     format_type: str = "short",
     published_at: str = "",
     notes: str = "",
+    links: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     clean_title = (title or "").strip()
     if not clean_title:
@@ -1719,7 +2279,56 @@ def add_tracked_video(
         )
         conn.commit()
         vid = cur.lastrowid
+    if links:
+        link_tracked_video(int(vid), **links)
     return get_tracked_video_detail(int(vid))
+
+
+VIDEO_LINK_FIELDS = ("project_id", "seo_id", "thumbnail_id", "thumbnail_variant", "title_angle", "template_id")
+
+
+def link_tracked_video(video_id: int, **fields: Any) -> dict[str, Any]:
+    """Attach the project, SEO pack, thumbnail layout and title angle that actually shipped (feeds channel learnings)."""
+    updates: dict[str, Any] = {}
+    for k in VIDEO_LINK_FIELDS:
+        if k not in fields:
+            continue
+        v = fields[k]
+        if k in ("seo_id", "thumbnail_id"):
+            v = int(v) if v not in (None, "") else None
+        else:
+            v = (str(v).strip() or None) if v is not None else None
+        updates[k] = v
+    if "title" in fields and str(fields["title"] or "").strip():
+        updates["title"] = _no_em_dash(str(fields["title"]).strip())
+    # Fill gaps from linked records so one click links everything
+    if updates.get("seo_id") and not updates.get("title_angle"):
+        seo = get_seo_record(int(updates["seo_id"]))
+        if seo:
+            angle = str(seo["pack"].get("recommended_angle") or "")
+            chosen = str(updates.get("title") or "").lower()
+            if not chosen:
+                with open_db() as conn:
+                    row = conn.execute("SELECT title FROM after_video_videos WHERE id = ?", (video_id,)).fetchone()
+                chosen = str(row["title"] if row else "").lower()
+            for opt in seo["pack"].get("title_options") or []:
+                if chosen and str(opt.get("title") or "").lower() == chosen:
+                    angle = str(opt.get("angle") or angle)
+            if angle:
+                updates["title_angle"] = angle
+    if updates.get("thumbnail_id") and not updates.get("thumbnail_variant"):
+        th = get_thumbnail_record(int(updates["thumbnail_id"]))
+        if th and th.get("chosen_variant"):
+            updates["thumbnail_variant"] = th["chosen_variant"]
+    if not updates:
+        return get_tracked_video_detail(video_id)
+    cols = ", ".join(f"{k} = ?" for k in updates)
+    with open_db() as conn:
+        cur = conn.execute(f"UPDATE after_video_videos SET {cols} WHERE id = ?", (*updates.values(), video_id))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise ValueError("Tracked video not found.")
+    return get_tracked_video_detail(video_id)
 
 
 def delete_tracked_video(video_id: int) -> bool:
@@ -1925,7 +2534,16 @@ def compute_reach_metrics(video: dict[str, Any], snapshots: list[dict[str, Any]]
     }
 
 
-def build_analytics_prompt(video: dict[str, Any], metrics: dict[str, Any], channel_videos: list[dict[str, Any]]) -> str:
+def build_analytics_prompt(
+    video: dict[str, Any],
+    metrics: dict[str, Any],
+    channel_videos: list[dict[str, Any]],
+    *,
+    channel_name: str = "",
+    learnings: str = "",
+    covered_topics: list[str] | None = None,
+    retention_drops: list[dict[str, Any]] | None = None,
+) -> str:
     compact_series = metrics.get("series") or []
     recent_lines = [
         f"- +{s['hours_from_pub']}h: {s['views']} views (delta +{s['delta_views']}, {s['vph']} views/hr), "
@@ -1942,27 +2560,40 @@ def build_analytics_prompt(video: dict[str, Any], metrics: dict[str, Any], chann
         f"Avg View Duration={str(metrics.get('latest_avg_view_duration_sec')) + 's' if metrics.get('latest_avg_view_duration_sec') is not None else 'not logged'}."
     )
     cadence_lines = [
-        f"- {v['title']} ({v['format_type']}, pub {v['published_at'][:16]}): {v['metrics']['latest_views']} views, phase={v['metrics']['phase']}"
+        f"- {v['title']} ({v['format_type']}, pub {fmt_ist(v['published_at'])}): {v['metrics']['latest_views']} views, phase={v['metrics']['phase']}"
         for v in channel_videos[:6]
     ]
+    drop_lines = [
+        f"- {d['at_label']}: retention fell {d['drop_pts']} pts during beat {d.get('beat_id') or '?'} "
+        f"({d.get('style') or 'unknown style'}, on screen: '{d.get('headline') or ''}', narration: '{(d.get('narration') or '')[:80]}')"
+        for d in (retention_drops or [])
+    ]
+    covered = [t for t in (covered_topics or []) if t][:25]
     return (
-        "You are an analytical YouTube growth strategist for a documentary business-stories channel (The Margin Files). "
+        f"You are an analytical YouTube growth strategist for the channel '{channel_name or 'this channel'}'. "
         "Analyze ONLY the real performance snapshots provided below. "
         "NEVER fabricate missing metrics (and DO NOT say a retention metric is missing if it appears in the carried-forward line below). "
         "If the video is under 2 hours old, treat velocity drops carefully as normal early Shorts test-batch gaps rather than dead reach.\n\n"
         "STRICT RULES:\n"
-        "1. NEXT VIDEO IDEA: NEVER suggest making another video about the SAME company/topic just analyzed. "
-        "Recommend a DIFFERENT real company, founder, or business story in the same niche (e.g., Nokia, Sony, Amul, McDonald's, Nintendo, Lego, Flipkart, Tata, IKEA). "
+        "1. NEXT VIDEO IDEA: Recommend a topic that is NOT in the 'Already covered' list below and fits the same niche as the channel's "
+        "best-performing videos. Ground the pick in the channel learnings when they exist (which angles, layouts, and formats earned the most views). "
         "Explain concretely WHAT story hook to open with and WHY its pacing/structure improves on the current video's real metrics (Stayed %, AVD, likes, comments).\n"
-        "2. NO EM DASHES: NEVER use em dashes or en dashes anywhere in your output. Use commas, periods, or simple hyphens (-) only.\n"
-        "3. TITLE NOTE: If the tracker label is a short internal label (like one word), do NOT assume it is the real public YouTube title.\n\n"
+        "2. RETENTION DROPS: When retention drops are listed, name the beat and give a specific fix for that moment (shorter line, earlier payoff, stronger visual change).\n"
+        "3. NO EM DASHES: NEVER use em dashes or en dashes anywhere in your output. Use commas, periods, or simple hyphens (-) only.\n"
+        "4. TITLE NOTE: If the tracker label is a short internal label (like one word), do NOT assume it is the real public YouTube title.\n"
+        "5. TIME ZONE: The audience and creator are in India. Express EVERY clock time and date in IST (India Standard Time, UTC+5:30), "
+        "e.g. 'Upload at 7:30 PM IST tomorrow'. NEVER write UTC or GMT times.\n\n"
         f"Video: {video['title']} ({video['format_type']})\n"
-        f"Published: {video['published_at']} ({metrics['hours_since_publish']}h ago)\n"
+        f"Published: {fmt_ist(video['published_at'])} ({metrics['hours_since_publish']}h ago)\n"
+        f"Current time: {fmt_ist(_utc_now())}\n"
         f"Peak velocity: {metrics['peak_vph']} views/hr | Latest velocity: {metrics['latest_vph']} views/hr | Decay from peak: {metrics['velocity_decay_pct']}%\n"
         f"Engagement rate: {metrics['engagement_rate_pct']}% | Computed phase: {metrics['phase_label']}\n"
         f"{retention_line}\n\n"
         "Deduplicated snapshots:\n" + ("\n".join(recent_lines) if recent_lines else "None") + "\n\n"
-        "Recent channel history:\n" + ("\n".join(cadence_lines) if cadence_lines else "Only this video tracked") + "\n\n"
+        + ("Retention drops mapped to beats:\n" + "\n".join(drop_lines) + "\n\n" if drop_lines else "")
+        + "Recent channel history:\n" + ("\n".join(cadence_lines) if cadence_lines else "Only this video tracked") + "\n\n"
+        + ("Channel learnings (real tracked data):\n" + learnings.strip() + "\n\n" if learnings.strip() else "")
+        + "Already covered (do not repeat):\n" + ("\n".join(f"- {t}" for t in covered) if covered else "- (nothing yet)") + "\n\n"
         "Respond with ONLY a single fenced ```json block matching this exact schema:\n"
         "```json\n"
         "{\n"
@@ -1972,7 +2603,8 @@ def build_analytics_prompt(video: dict[str, Any], metrics: dict[str, Any], chann
         '  "summary": "2-3 sentence honest read using the actual views, engagement, Stayed %, and AVD numbers",\n'
         '  "strengths": ["Up to 3 specific positives grounded in the numbers"],\n'
         '  "improvements": ["Up to 3 concrete structural fixes for the next video (hook, retention, comment CTA, pacing)"],\n'
-        '  "next_video_angle": "2-3 sentences pitching a DIFFERENT company/story with the exact opening hook and why it should beat this video\'s metrics",\n'
+        '  "retention_fixes": ["One fix per listed retention drop, naming the beat (empty list if none listed)"],\n'
+        '  "next_video_angle": "2-3 sentences pitching a topic NOT already covered, with the exact opening hook and why it should beat this video\'s metrics",\n'
         '  "confidence": "low or medium or high (based on age and number of spaced snapshots)"\n'
         "}\n"
         "```"
@@ -1985,7 +2617,7 @@ def save_analytics_report(
     backend: str,
     model: str,
 ) -> dict[str, Any]:
-    report = _no_em_dash(report)
+    report = utc_text_to_ist(_no_em_dash(report))
     verdict = str(report.get("verdict") or "WAIT").upper()
     if verdict not in ("WAIT", "PREPARE_NEXT", "UPLOAD_NOW"):
         verdict = "PREPARE_NEXT"
@@ -2030,20 +2662,41 @@ def get_tracked_video_detail(video_id: int) -> dict[str, Any]:
             "SELECT * FROM after_video_reports WHERE video_id = ? ORDER BY id DESC LIMIT 1",
             (video_id,),
         ).fetchone()
+        ret_row = conn.execute(
+            "SELECT * FROM after_video_retention WHERE video_id = ? ORDER BY id DESC LIMIT 1",
+            (video_id,),
+        ).fetchone()
     video["metrics"] = compute_reach_metrics(video, snaps)
     video["latest_report"] = (
         {
             "id": rep_row["id"],
             "verdict": rep_row["verdict"],
-            "next_upload_window": rep_row["next_upload_window"],
-            "report": json.loads(rep_row["report_json"]),
+            "next_upload_window": utc_text_to_ist(rep_row["next_upload_window"]),
+            "report": utc_text_to_ist(json.loads(rep_row["report_json"])),
             "backend": rep_row["backend"],
             "model": rep_row["model"],
             "created_at": rep_row["created_at"],
         }
         if rep_row else None
     )
+    video["retention"] = (
+        {"id": ret_row["id"], "points": json.loads(ret_row["points_json"]), "source": ret_row["source"], "created_at": ret_row["created_at"]}
+        if ret_row else None
+    )
     return video
+
+
+def save_retention(video_id: int, points: list[tuple[float, float]], source: str = "manual") -> dict[str, Any]:
+    now = _utc_now()
+    with open_db() as conn:
+        if not conn.execute("SELECT id FROM after_video_videos WHERE id = ?", (video_id,)).fetchone():
+            raise ValueError("Tracked video not found.")
+        cur = conn.execute(
+            "INSERT INTO after_video_retention (video_id, points_json, source, created_at) VALUES (?, ?, ?, ?)",
+            (video_id, json.dumps([[round(t, 2), round(v, 2)] for t, v in points]), source, now),
+        )
+        conn.commit()
+        return {"id": cur.lastrowid, "video_id": video_id, "created_at": now}
 
 
 def list_tracked_videos() -> list[dict[str, Any]]:
@@ -2056,42 +2709,12 @@ def get_after_video_state() -> dict[str, Any]:
     with open_db() as conn:
         thumb_rows = conn.execute("SELECT * FROM after_video_thumbnails ORDER BY id DESC LIMIT 12").fetchall()
         seo_rows = conn.execute("SELECT * FROM after_video_seo ORDER BY id DESC LIMIT 12").fetchall()
-    thumbnails = [
-        {
-            "id": r["id"],
-            "headline": r["headline"],
-            "subline": r["subline"],
-            "badge": r["badge"],
-            "accent_word": r["accent_word"],
-            "stat_callout": r["stat_callout"],
-            "preset_id": r["preset_id"],
-            "aspect_ratio": r["aspect_ratio"],
-            "image_prompt": r["image_prompt"],
-            "files": json.loads(r["files_json"]),
-            "script_excerpt": r["script_excerpt"],
-            "created_at": r["created_at"],
-        }
-        for r in thumb_rows
-    ]
-    seo_packs = [
-        {
-            "id": r["id"],
-            "recommended_title": r["recommended_title"],
-            "channel_name": r["channel_name"],
-            "language": r["language"],
-            "format_type": r["format_type"],
-            "script_excerpt": r["script_excerpt"],
-            "pack": json.loads(r["pack_json"]),
-            "backend": r["backend"],
-            "model": r["model"],
-            "created_at": r["created_at"],
-        }
-        for r in seo_rows
-    ]
     return {
         "presets": list(THUMBNAIL_PRESETS.values()),
-        "thumbnails": thumbnails,
-        "seo_packs": seo_packs,
+        "thumbnails": [_thumb_row(r) for r in thumb_rows],
+        "seo_packs": [_seo_row(r) for r in seo_rows],
         "videos": list_tracked_videos(),
         "brand_logo_ready": BRAND_LOGO_PATH.is_file(),
+        "variant_usage": thumbnail_variant_usage(),
+        "variants": [{"key": k, "label": lbl} for k, lbl in THUMBNAIL_VARIANTS],
     }

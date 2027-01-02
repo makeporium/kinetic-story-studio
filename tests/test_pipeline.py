@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,10 @@ import script_comprehension  # noqa: E402
 import sfx_studio  # noqa: E402
 import studio_server  # noqa: E402
 import voice_sync  # noqa: E402
+
+
+HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+NEEDS_FFMPEG = unittest.skipUnless(HAS_FFMPEG, "FFmpeg/FFprobe not on PATH (run requirement.bat)")
 
 
 class PipelineTests(unittest.TestCase):
@@ -485,6 +490,7 @@ class PipelineTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    @NEEDS_FFMPEG
     def test_animal_template_rig_and_low_sfx_bgm_mix(self) -> None:
         cat = history_db.load_catalog()
         self.assertIn("animal-story", cat["templates"])
@@ -558,6 +564,7 @@ class PipelineTests(unittest.TestCase):
             self.assertGreater(report["voice_rms"], sfx_active)
             self.assertGreater(sfx_active, report["actual_bgm_rms"])
 
+    @NEEDS_FFMPEG
     def test_voice_modes_settings_tts_and_chat_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1030,6 +1037,7 @@ class PipelineTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    @NEEDS_FFMPEG
     def test_motion_doctrine_math_flash_qa_and_installed_skills(self) -> None:
         # 1. Verify HyperFrames cut-the-curve & shot-director math helpers in engine/core/math.js
         math_url = (ENGINE_CORE / "math.js").resolve().as_uri()
@@ -1306,10 +1314,10 @@ class PipelineTests(unittest.TestCase):
                 self.assertTrue(any("[agy] Session initialized" in ln["text"] for ln in recent))
                 self.assertTrue(any("[agy] Completed" in ln["text"] for ln in recent))
 
-                # 4. Verify UI defaults to 3-panel Split View (Status Bar + Chat + Live Terminal), animations & global /api/events SSE
+                # 4. Verify UI opens on the Chat view (Split + Terminal still one click away), animations & global /api/events SSE
                 with urllib.request.urlopen(f"{base}/") as r:
                     html = r.read().decode("utf-8")
-                    self.assertIn('data-layout="split"', html)
+                    self.assertIn('data-layout="chat"', html)
                     self.assertIn('data-status="idle"', html)
                     self.assertIn('data-pane="split"', html)
                     self.assertIn('id="statusTag"', html)
@@ -1754,6 +1762,143 @@ class PipelineTests(unittest.TestCase):
             sig = sfx_studio.synth_sfx(kind, seed=7)
             self.assertGreater(len(sig), 4000)
             self.assertTrue(np.all(np.isfinite(sig)))
+
+
+class GrowthLoopTests(unittest.TestCase):
+    """SEO audit, title scoring, hook grading, chapters, retention mapping, and record linking."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {"KINETIC_HISTORY_DB": str(Path(self._td.name) / "history.db")})
+        self._env.start()
+        import after_video
+        import growth
+        self.av = after_video
+        self.growth = growth
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._td.cleanup()
+
+    SCRIPT = (
+        "Ek company mein hot dog ki keemat badhaane ki baat karne par CEO ko dhamki mil gayi thi! "
+        "Costco 1985 se hot dog aur cold drink ka combo sirf 1 dollar 50 cents mein bech rahi hai."
+    )
+
+    def test_claim_numbers_are_grounded_in_script(self) -> None:
+        # Spoken prices ("1 dollar 50 cents") ground "$1.50"; years match; invented numbers are flagged
+        self.assertEqual(self.av.ungrounded_numbers("Costco $1.50 since 1985", self.SCRIPT), [])
+        self.assertEqual(self.av.ungrounded_numbers("Costco sold 2000 hot dogs", self.SCRIPT), ["2000"])
+        # Clock times, chapter stamps, and short list markers are not claims
+        self.assertEqual(self.av.ungrounded_numbers("0:00 Intro (1) IKEA (2) Aldi", self.SCRIPT), [])
+
+    def test_seo_pack_drops_junk_tags_ranks_titles_and_audits(self) -> None:
+        pack = {
+            "primary_keyword": "Costco hot dog",
+            "title_options": [
+                {"title": "Costco Hot Dog: Why Co-Founder Threatened His Own CEO", "angle": "Shock Contrast"},
+                {"title": "The Untold Story Of A Legendary Retail Price Decision", "angle": "Curiosity Gap"},
+            ],
+            "recommended_title": "The Untold Story Of A Legendary Retail Price Decision",
+            "description": "Costco hot dog ka $1.50 combo 1985 se same hai.\n\n#Costco #Shorts",
+            "hashtags": ["#Costco", "#Shorts", "#JimSinegal"],
+            "tags": ["costco hot dog", "business stories Hinglish", "viral shorts", "Costco Hot Dog", "jim sinegal costco"] * 1,
+            "pinned_comment": "Next: (1) IKEA (2) Aldi?",
+        }
+        rec = self.av.save_seo_pack(pack=pack, channel_name="Test", language="Hinglish", format_type="short",
+                                    script=self.SCRIPT, backend="test", model="test", prior_titles=[])
+        p = rec["pack"]
+        self.assertNotIn("business stories Hinglish", p["tags"])
+        self.assertNotIn("viral shorts", p["tags"])
+        self.assertEqual(sum(1 for t in p["tags"] if t.lower() == "costco hot dog"), 1)
+        self.assertNotIn("#Shorts", p["description"])
+        self.assertEqual(p["title_ranking"][0]["title"], "Costco Hot Dog: Why Co-Founder Threatened His Own CEO")
+        self.assertIn("pick_conflict", p)
+        audit = p["seo_audit"]
+        self.assertLess(audit["score"], 100)
+        labels = {c["label"]: c["ok"] for c in audit["checks"]}
+        self.assertTrue(labels["Every number is in the script"])
+
+    def test_prior_titles_flag_repeats_but_not_the_same_video(self) -> None:
+        self.av.add_tracked_video(title="Samsung Used to Sell Dried Fish & Noodles?! (1938)", published_at="2026-12-01T10:00:00Z")
+        sc = self.av.score_title("Samsung Used to Sell Dried Fish and Noodles (1938)", primary_kw="Samsung", script="Samsung 1938 noodles",
+                                 format_type="short", prior_titles=self.av.prior_titles_for("", "a different script"))
+        self.assertIn("too similar to a title you already used", sc["notes"])
+
+    def test_upload_advice_is_always_in_ist(self) -> None:
+        self.assertEqual(self.av.utc_text_to_ist("targeting around 14:00 UTC"), "targeting around 7:30 PM IST")
+        self.assertEqual(self.av.utc_text_to_ist("post at 2 PM GMT"), "post at 7:30 PM IST")
+        self.assertEqual(self.av.utc_text_to_ist("Upload at 7:30 PM IST"), "Upload at 7:30 PM IST")
+        self.assertEqual(self.av.fmt_ist("2027-01-01T14:03:00+00:00"), "1 Jan 2027, 7:33 PM IST")
+        vid = self.av.add_tracked_video(title="A", published_at="2027-01-01T14:03:00Z")
+        self.av.add_snapshot(vid["id"], views=10)
+        vid = self.av.get_tracked_video_detail(vid["id"])
+        prompt = self.av.build_analytics_prompt(vid, vid["metrics"], [vid])
+        self.assertIn("Published: 1 Jan 2027, 7:33 PM IST", prompt)
+        self.assertNotIn("+00:00", prompt)
+        saved = self.av.save_analytics_report(vid["id"], {"verdict": "WAIT", "next_upload_window": "Upload at 13:30 UTC"}, "t", "t")
+        self.assertEqual(saved["next_upload_window"], "Upload at 7:00 PM IST")
+
+    def test_hook_grader_rewards_conflict_and_penalizes_greetings(self) -> None:
+        strong = self.growth.grade_hook(self.SCRIPT)
+        weak = self.growth.grade_hook("Hello guys, aaj hum baat karenge ek company ke baare mein.")
+        self.assertGreater(strong["score"], weak["score"])
+        self.assertIn("Cut the greeting; open on the most surprising fact.", weak["tips"])
+
+    def test_chapters_and_retention_drops_map_to_beats(self) -> None:
+        timeline = {
+            "duration_sec": 60.0,
+            "beats": [
+                {"id": "B1", "start_sec": 0.0, "end_sec": 8.0, "headline_text": "THE HOOK", "style": "character-acting"},
+                {"id": "B2", "start_sec": 8.0, "end_sec": 24.0, "headline_text": "COSTCO — 1985", "style": "documentary-map"},
+                {"id": "B3", "start_sec": 24.0, "end_sec": 40.0, "headline_text": "THE RULE", "style": "editorial-motion"},
+                {"id": "B4", "start_sec": 40.0, "end_sec": 60.0, "headline_text": "PAYOFF", "style": "collage-25d"},
+            ],
+        }
+        chapters = self.growth.build_chapters(timeline)
+        self.assertEqual(chapters[0]["start_sec"], 0.0)
+        self.assertGreaterEqual(len(chapters), 3)
+        self.assertIn("0:24 The Rule", self.growth.chapters_text(chapters))
+        # B2 starts only 8s in, so it merges into the first chapter (YouTube needs >= 10s per chapter)
+        self.assertNotIn("0:08", self.growth.chapters_text(chapters))
+        self.assertEqual(self.growth._chapter_label({"headline_text": "COSTCO — 1985"}), "Costco 1985")
+
+        pts = self.growth.parse_retention_text("0:00 100\n0:04 95\n0:08 93\n0:10 80\n0:14 78\n0:30 70\n50% 66", 60.0)
+        self.assertIn((30.0, 66.0), pts)  # "50%" of a 60s video
+        drops = self.growth.map_drops_to_beats(self.growth.detect_drops(pts), timeline)
+        self.assertEqual(drops[0]["beat_id"], "B2")
+        with self.assertRaises(ValueError):
+            self.growth.parse_retention_text("no numbers here", 60.0)
+
+    def test_tracked_video_links_feed_learnings(self) -> None:
+        thumb = self.av.save_thumbnail_record(headline="H", subline="", badge="", accent_word="", stat_callout="", preset_id="viral_doc",
+                                              aspect_ratio="9:16", image_prompt="", files=[], script="", project_id="p1")
+        self.av.choose_thumbnail_variant(thumb["id"], "dossier")
+        vid = self.av.add_tracked_video(title="A", published_at="2026-12-01T10:00:00Z",
+                                        links={"project_id": "p1", "thumbnail_id": thumb["id"], "title_angle": "Shock Contrast"})
+        self.assertEqual(vid["thumbnail_variant"], "dossier")
+        self.assertEqual(self.av.thumbnail_variant_usage()["dossier"], 1)
+        self.av.add_snapshot(vid["id"], views=500, recorded_at="2026-12-02T12:00:00Z")
+        vid2 = self.av.add_tracked_video(title="B", published_at="2026-12-03T10:00:00Z", links={"title_angle": "Curiosity Gap"})
+        self.av.add_snapshot(vid2["id"], views=120, recorded_at="2026-12-04T12:00:00Z")
+        ins = self.growth.compute_channel_insights()
+        self.assertEqual(ins["measured_24h"], 2)
+        self.assertEqual(ins["groups"]["title_angle"][0]["value"], "Shock Contrast")
+        self.assertTrue(any(line.startswith("- Title angle:") for line in ins["prompt_lines"]))
+        with self.assertRaises(ValueError):
+            self.av.choose_thumbnail_variant(thumb["id"], "nope")
+
+    def test_thumbnail_renders_badge_subline_and_never_overflows(self) -> None:
+        with mock.patch.object(self.av, "THUMBS_DIR", Path(self._td.name) / "thumbs"), \
+                mock.patch.object(self.av, "BG_DIR", Path(self._td.name) / "bgs"):
+            files = self.av.render_thumbnail_variants(
+                headline="A VERY LONG SETUP HEADLINE THAT KEEPS GOING", punchline="AND AN EVEN LONGER PUNCHLINE!",
+                subline="A subline that should drop first when space runs out", badge="CASE FILE",
+                accent_word="LONG", stat_callout="$1.50", aspect_ratio="16:9", brand_name="",
+            )
+            self.assertEqual([f["key"] for f in files], ["viral", "dossier", "impact"])
+            for f in files:
+                self.assertTrue((self.av.THUMBS_DIR / f["filename"]).is_file())
 
 
 if __name__ == "__main__":

@@ -149,6 +149,8 @@
     const params = new URLSearchParams(location.search);
     const projectUrl = params.get('project') || './';
     const isRender = params.get('render') === '1';
+    // Platform exports (Reels/TikTok) lift captions out of the app's bottom UI overlay
+    const captionYFrac = parseFloat(params.get('caption_y') || '');
     if (isRender) document.body.classList.add('render-mode');
 
     const canvas = document.getElementById('stage');
@@ -335,6 +337,7 @@
         const phrase = state.clock.getCaptionPhrase(f, state.timeline.caption_max_words || 3);
         drawCaptions(ctx, w, h, phrase, {
           activeColor: state.timeline.palette?.accent1 || '#fbbf24',
+          ...(Number.isFinite(captionYFrac) ? { y: h * captionYFrac } : {}),
         });
       }
 

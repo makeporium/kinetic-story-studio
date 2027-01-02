@@ -729,6 +729,8 @@ def main() -> None:
     parser.add_argument("--no-history", action="store_true", help="Do not record completed render into history DB")
     parser.add_argument("--db", help="Optional custom SQLite history DB path")
     parser.add_argument("--workers", type=_parse_workers_arg, default=0, help="Parallel headless Chromium workers (0 = balanced auto, 'max' = max safe CPU/RAM)")
+    parser.add_argument("--caption-y-frac", type=float, help="Caption baseline as a fraction of frame height (platform safe-zone exports, e.g. 0.70 for TikTok)")
+    parser.add_argument("--video-only", action="store_true", help="Render mode only: skip storyboard and motion-grid contact sheets")
     args = parser.parse_args()
 
     project_dir = Path(args.project_dir).resolve()
@@ -749,6 +751,8 @@ def main() -> None:
 
         w, h = int(timeline["width"]), int(timeline["height"])
         url = f"http://127.0.0.1:{port}/engine/studio.html?project=/project/&render=1"
+        if args.caption_y_frac is not None:
+            url += f"&caption_y={min(0.95, max(0.3, args.caption_y_frac)):.3f}"
         run_parallel = args.mode == "render" and resolve_render_workers(args.workers, int(timeline["total_frames"])) > 1
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -761,8 +765,9 @@ def main() -> None:
             elif args.mode == "motion-grid":
                 run_motion_grid(page, timeline, out_dir)
             elif args.mode == "render":
-                run_stills(page, timeline, out_dir)
-                run_motion_grid(page, timeline, out_dir)
+                if not args.video_only:
+                    run_stills(page, timeline, out_dir)
+                    run_motion_grid(page, timeline, out_dir)
                 if not run_parallel:
                     run_full_render(
                         page,

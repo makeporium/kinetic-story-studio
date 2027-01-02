@@ -94,6 +94,10 @@ def load_studio_settings(settings_path: Path | None = None) -> dict[str, Any]:
         "default_tts_provider": "elevenlabs",
         "youtube_api_key": "",
         "youtube_channel_id": "",
+        "youtube_oauth_client_id": "",
+        "youtube_oauth_client_secret": "",
+        "channel_name": "",
+        "brand_name": "",
     }
     if path.is_file():
         try:
@@ -144,6 +148,19 @@ def save_studio_settings(updates: dict[str, Any], settings_path: Path | None = N
         cur["hf_token"] = ""
     elif isinstance(updates.get("hf_token"), str) and updates["hf_token"].strip():
         cur["hf_token"] = updates["hf_token"].strip()
+
+    # Channel identity may be cleared explicitly (empty string), unlike API keys
+    for field in ("channel_name", "brand_name"):
+        if field in updates and isinstance(updates[field], str):
+            cur[field] = updates[field].strip()[:60]
+
+    if isinstance(updates.get("youtube_oauth_client_id"), str) and updates["youtube_oauth_client_id"].strip():
+        cur["youtube_oauth_client_id"] = updates["youtube_oauth_client_id"].strip()
+    if updates.get("clear_youtube_oauth"):
+        cur["youtube_oauth_client_id"] = ""
+        cur["youtube_oauth_client_secret"] = ""
+    elif isinstance(updates.get("youtube_oauth_client_secret"), str) and updates["youtube_oauth_client_secret"].strip():
+        cur["youtube_oauth_client_secret"] = updates["youtube_oauth_client_secret"].strip()
 
     if updates.get("clear_youtube_key"):
         cur["youtube_api_key"] = ""
@@ -585,6 +602,10 @@ def public_settings_summary(settings_path: Path | None = None) -> dict[str, Any]
         "youtube_configured": bool(yt_key),
         "youtube_masked": _mask_secret(yt_key),
         "youtube_channel_id": s.get("youtube_channel_id", ""),
+        "youtube_oauth_configured": bool(s.get("youtube_oauth_client_id") and s.get("youtube_oauth_client_secret")),
+        "youtube_oauth_client_id": s.get("youtube_oauth_client_id", ""),
+        "channel_name": s.get("channel_name", ""),
+        "brand_name": s.get("brand_name", ""),
     }
 
 

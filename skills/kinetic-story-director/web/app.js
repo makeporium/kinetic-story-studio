@@ -1,4 +1,24 @@
 const STORAGE_CUSTOM_DIRS = "kinetic_studio_custom_dirs_v1";
+const STORAGE_RIGHT_PANE = "kinetic_studio_right_pane_v1";
+const STORAGE_SPLIT_RATIO = "kinetic_studio_split_ratio_v1";
+const DEFAULT_SPLIT_RATIO = 0.68;
+
+function readPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v;
+  } catch {
+    return fallback;
+  }
+}
+
+function writePref(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    /* storage blocked: preference just is not remembered */
+  }
+}
 
 const state = {
   templates: {},
@@ -22,7 +42,8 @@ const state = {
   outputDir: "",
   videoFormat: "mp4",
   videoNameAutoSource: null,
-  rightPane: "split",
+  rightPane: "chat",
+  splitRatio: DEFAULT_SPLIT_RATIO,
   chatMessages: [],
   chatBusy: false,
   ttsGenerating: false,
@@ -45,7 +66,7 @@ const state = {
   lastSnap: null,
   lastSnapAt: 0,
   lastEtaRemaining: 0,
-  statusCollapsed: false,
+  statusCollapsed: null,
   lastLogText: "",
   compTimer: null,
   compRecTemplate: null,
@@ -102,6 +123,12 @@ const el = {
   compApplyTplBtn: document.getElementById("compApplyTplBtn"),
   analyzeScriptBtn: document.getElementById("analyzeScriptBtn"),
   compBeatsList: document.getElementById("compBeatsList"),
+  hookScore: document.getElementById("hookScore"),
+  hookCaption: document.getElementById("hookCaption"),
+  hookGradeBtn: document.getElementById("hookGradeBtn"),
+  hookRewriteBtn: document.getElementById("hookRewriteBtn"),
+  hookTips: document.getElementById("hookTips"),
+  hookRewrites: document.getElementById("hookRewrites"),
   guidanceInput: document.getElementById("guidanceInput"),
   agentBar: document.getElementById("agentBar"),
   agentMeta: document.getElementById("agentMeta"),
@@ -133,6 +160,7 @@ const el = {
   fileTelemetryBar: document.getElementById("fileTelemetryBar"),
 
   chatPane: document.getElementById("chatPane"),
+  paneResizer: document.getElementById("paneResizer"),
   chatLiveBanner: document.getElementById("chatLiveBanner"),
   chatLiveText: document.getElementById("chatLiveText"),
   chatOpenTerminalBtn: document.getElementById("chatOpenTerminalBtn"),
@@ -178,6 +206,13 @@ const el = {
   setYoutubeKey: document.getElementById("setYoutubeKey"),
   clearYoutubeBtn: document.getElementById("clearYoutubeBtn"),
   setYoutubeChannelId: document.getElementById("setYoutubeChannelId"),
+  setChannelName: document.getElementById("setChannelName"),
+  setBrandName: document.getElementById("setBrandName"),
+  setOauthClientId: document.getElementById("setOauthClientId"),
+  setOauthSecret: document.getElementById("setOauthSecret"),
+  oauthStatusPill: document.getElementById("oauthStatusPill"),
+  oauthConnectBtn: document.getElementById("oauthConnectBtn"),
+  oauthDisconnectBtn: document.getElementById("oauthDisconnectBtn"),
   setDefaultProviderSeg: document.getElementById("setDefaultProviderSeg"),
   settingsFeedback: document.getElementById("settingsFeedback"),
 
@@ -261,18 +296,73 @@ function addTerminalLine(ts, stream, text, seq = null, animate = false) {
   }
 }
 
-function setRightPane(pane) {
+function setRightPane(pane, remember = true) {
   const valid = ["split", "chat", "terminal"];
-  state.rightPane = valid.includes(pane) ? pane : "split";
+  state.rightPane = valid.includes(pane) ? pane : "chat";
+  if (remember) writePref(STORAGE_RIGHT_PANE, state.rightPane);
   el.chatPane.hidden = state.rightPane === "terminal";
   el.terminalPane.hidden = state.rightPane === "chat";
+  if (el.paneResizer) el.paneResizer.hidden = state.rightPane !== "split";
   if (el.consolePane) el.consolePane.dataset.layout = state.rightPane;
+  applySplitRatio();
   el.rightTabSeg.querySelectorAll(".seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.pane === state.rightPane);
   });
   if (state.lastSnap) {
     renderDetailedStatus(state.lastSnap);
   }
+}
+
+function applySplitRatio() {
+  if (!el.consolePane) return;
+  const r = Math.min(0.85, Math.max(0.3, Number(state.splitRatio) || DEFAULT_SPLIT_RATIO));
+  el.consolePane.style.setProperty("--chat-share", String(r));
+  el.consolePane.style.setProperty("--term-share", String(1 - r));
+}
+
+function bindPaneResizer() {
+  const bar = el.paneResizer;
+  if (!bar) return;
+  state.splitRatio = Number(readPref(STORAGE_SPLIT_RATIO, DEFAULT_SPLIT_RATIO)) || DEFAULT_SPLIT_RATIO;
+  applySplitRatio();
+  let dragging = false;
+  const onMove = (e) => {
+    if (!dragging) return;
+    const top = el.chatPane.getBoundingClientRect().top;
+    const bottom = el.terminalPane.getBoundingClientRect().bottom;
+    const span = bottom - top;
+    if (span <= 0) return;
+    state.splitRatio = (e.clientY - top) / span;
+    applySplitRatio();
+  };
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    bar.classList.remove("dragging");
+    document.body.classList.remove("is-resizing");
+    writePref(STORAGE_SPLIT_RATIO, state.splitRatio.toFixed(3));
+  };
+  bar.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+    document.body.classList.add("is-resizing");
+  });
+  bar.addEventListener("pointermove", onMove);
+  bar.addEventListener("pointerup", stop);
+  bar.addEventListener("pointercancel", stop);
+  bar.addEventListener("dblclick", () => {
+    state.splitRatio = DEFAULT_SPLIT_RATIO;
+    applySplitRatio();
+    writePref(STORAGE_SPLIT_RATIO, DEFAULT_SPLIT_RATIO);
+  });
+  bar.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    state.splitRatio += e.key === "ArrowUp" ? -0.05 : 0.05;
+    applySplitRatio();
+    writePref(STORAGE_SPLIT_RATIO, state.splitRatio.toFixed(3));
+  });
 }
 
 function setVoiceMode(mode) {
@@ -1079,10 +1169,59 @@ function populateSettingsModal() {
     el.setYoutubeChannelId.value = s.youtube_channel_id || "";
   }
 
+  if (el.setChannelName) el.setChannelName.value = s.channel_name || "";
+  if (el.setBrandName) el.setBrandName.value = s.brand_name || "";
+  if (el.setOauthClientId) {
+    el.setOauthClientId.value = s.youtube_oauth_client_id || "";
+    el.setOauthSecret.value = "";
+    el.setOauthSecret.placeholder = s.youtube_oauth_configured ? "Saved (leave blank to keep)" : "GOCSPX-…";
+    refreshOauthStatus();
+  }
+
   el.setDefaultProviderSeg.querySelectorAll(".seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.provider === state.settingsDefaultProvider);
   });
   el.settingsFeedback.textContent = "Stored locally in ~/.kinetic-studio/settings.json";
+}
+
+async function refreshOauthStatus() {
+  if (!el.oauthStatusPill) return;
+  try {
+    const res = await fetch("/api/youtube/status");
+    const st = await res.json();
+    const ch = st.channel?.title;
+    el.oauthStatusPill.textContent = st.connected ? `Connected${ch ? ` (${ch})` : ""}` : st.client_configured ? "Client saved, not connected" : "Not connected";
+    el.oauthStatusPill.className = `status-pill ${st.connected ? "ok" : ""}`;
+    el.oauthDisconnectBtn.hidden = !st.connected;
+    el.oauthConnectBtn.textContent = st.connected ? "Reconnect" : "Connect YouTube";
+  } catch {
+    el.oauthStatusPill.textContent = "Status unavailable";
+  }
+}
+
+async function connectYouTube() {
+  if (el.setOauthClientId.value.trim() || el.setOauthSecret.value.trim()) {
+    await saveSettings({ keepOpen: true });
+  }
+  try {
+    const res = await fetch("/api/youtube/oauth/start");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not start Google sign-in");
+    window.open(data.auth_url, "yt-oauth", "width=520,height=680");
+    el.settingsFeedback.textContent = "Finish Google sign-in in the new tab, then return here.";
+    const poll = window.setInterval(async () => {
+      await refreshOauthStatus();
+      if (el.oauthStatusPill.classList.contains("ok")) window.clearInterval(poll);
+    }, 2500);
+    window.setTimeout(() => window.clearInterval(poll), 180000);
+  } catch (err) {
+    el.settingsFeedback.textContent = `YouTube: ${err.message}`;
+  }
+}
+
+async function disconnectYouTube() {
+  await fetch("/api/youtube/disconnect", { method: "POST" });
+  await refreshOauthStatus();
 }
 
 function openSettingsModal() {
@@ -1094,7 +1233,7 @@ function closeSettingsModal() {
   el.settingsModal.hidden = true;
 }
 
-async function saveSettings() {
+async function saveSettings(opts = {}) {
   el.saveSettingsBtn.disabled = true;
   el.saveSettingsBtn.textContent = "Saving…";
   try {
@@ -1110,7 +1249,11 @@ async function saveSettings() {
       clear_hf_token: state.settingsClearHf,
       clear_youtube_key: Boolean(state.settingsClearYoutube),
       youtube_channel_id: el.setYoutubeChannelId ? el.setYoutubeChannelId.value.trim() : "",
+      channel_name: el.setChannelName ? el.setChannelName.value.trim() : "",
+      brand_name: el.setBrandName ? el.setBrandName.value.trim() : "",
     };
+    if (el.setOauthClientId && el.setOauthClientId.value.trim()) payload.youtube_oauth_client_id = el.setOauthClientId.value.trim();
+    if (el.setOauthSecret && el.setOauthSecret.value.trim()) payload.youtube_oauth_client_secret = el.setOauthSecret.value.trim();
     if (el.setElevenKey.value.trim()) payload.elevenlabs_api_key = el.setElevenKey.value.trim();
     if (el.setGeminiKey.value.trim()) payload.gemini_api_key = el.setGeminiKey.value.trim();
     if (el.setHfToken.value.trim()) payload.hf_token = el.setHfToken.value.trim();
@@ -1132,12 +1275,67 @@ async function saveSettings() {
       await refreshElevenLabsVoices(true);
     }
     validateAll();
-    closeSettingsModal();
+    if (!opts.keepOpen) closeSettingsModal();
   } catch (err) {
     el.settingsFeedback.textContent = `Error: ${err.message}`;
   } finally {
     el.saveSettingsBtn.disabled = false;
     el.saveSettingsBtn.textContent = "Save Settings";
+  }
+}
+
+/* ---------- HOOK GRADER (first 3 seconds) ---------- */
+async function gradeHook(withAi) {
+  const script = el.scriptInput.value.trim();
+  if (script.split(/\s+/).length < 3) {
+    el.hookCaption.textContent = "Write at least the opening line first.";
+    return;
+  }
+  const btn = withAi ? el.hookRewriteBtn : el.hookGradeBtn;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = withAi ? "Rewriting…" : "Grading…";
+  try {
+    const res = await fetch("/api/hook-grade", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ script, ai: withAi }),
+    });
+    const g = await res.json();
+    if (!res.ok) throw new Error(g.error || "Hook grading failed");
+    el.hookScore.hidden = false;
+    el.hookScore.textContent = `Hook ${g.score}/100`;
+    el.hookScore.dataset.grade = g.grade;
+    el.hookCaption.textContent = `Opening: "${g.first_sentence}"`;
+    el.hookTips.hidden = !g.tips.length;
+    el.hookTips.innerHTML = g.tips.map((t) => `<li>${escHtml(t)}</li>`).join("");
+    const rewrites = g.rewrites || [];
+    el.hookRewrites.hidden = !rewrites.length;
+    el.hookRewrites.innerHTML = rewrites
+      .map(
+        (r, i) => `
+        <div class="hook-rewrite">
+          <div><strong>${escHtml(r.line)}</strong> <span class="hook-mini">${r.score}/100</span>
+            ${r.ungrounded?.length ? `<span class="hook-warn" title="Not in your script">number not in script: ${escHtml(r.ungrounded.join(", "))}</span>` : ""}
+            <div class="field-caption">${escHtml(r.why)}</div></div>
+          <button type="button" class="link-btn" data-hook-use="${i}">Use</button>
+        </div>`
+      )
+      .join("");
+    el.hookRewrites.querySelectorAll("[data-hook-use]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const r = rewrites[Number(b.dataset.hookUse)];
+        const cur = el.scriptInput.value;
+        el.scriptInput.value = g.first_sentence && cur.includes(g.first_sentence) ? cur.replace(g.first_sentence, r.line) : `${r.line} ${cur}`;
+        el.scriptInput.dispatchEvent(new Event("input", { bubbles: true }));
+        gradeHook(false);
+      });
+    });
+  } catch (err) {
+    el.hookCaption.textContent = `Hook grader: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 
@@ -1150,13 +1348,18 @@ function escHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function statusDetailsCollapsed(isRunning) {
+  return state.statusCollapsed === null ? !isRunning : state.statusCollapsed;
+}
+
 function renderDetailedStatus(snap) {
   if (!snap) return;
   el.statusDrawer.hidden = false;
-  el.statusDetailsBody.hidden = state.statusCollapsed;
-  el.toggleStatusBtn.textContent = state.statusCollapsed ? "Show details" : "Hide details";
-
   const isRunning = snap.status === "running" || snap.status === "queued";
+  const collapsed = statusDetailsCollapsed(isRunning);
+  el.statusDetailsBody.hidden = collapsed;
+  el.toggleStatusBtn.textContent = collapsed ? "Show details" : "Hide details";
+
   const isFailed = snap.status === "failed" || snap.status === "cancelled";
   if (el.statusTag) {
     el.statusTag.textContent = isRunning
@@ -1537,7 +1740,7 @@ function attachToJob(jobSnap, replayLogs = false) {
 
 async function startProduction() {
   if (state.jobRunning) return;
-  if (state.rightPane === "chat") setRightPane("split");
+  if (state.rightPane === "chat") setRightPane("split", false);
   addTerminalLine(0, "info", "──── Starting new production job ────");
   el.outputPanel.hidden = true;
   el.finalVideo.hidden = true;
@@ -1629,7 +1832,7 @@ async function init() {
   renderOutputDirs();
   setTtsProvider(state.ttsProvider);
   setVoiceMode("file");
-  setRightPane("split");
+  setRightPane(readPref(STORAGE_RIGHT_PANE, "chat"), false);
   renderChat();
   validateAll();
 
@@ -1828,9 +2031,17 @@ async function init() {
     btn.addEventListener("click", () => setRightPane(btn.dataset.pane));
   });
   el.toggleStatusBtn.addEventListener("click", () => {
-    state.statusCollapsed = !state.statusCollapsed;
+    state.statusCollapsed = !el.statusDetailsBody.hidden;
     el.statusDetailsBody.hidden = state.statusCollapsed;
     el.toggleStatusBtn.textContent = state.statusCollapsed ? "Show details" : "Hide details";
+  });
+  bindPaneResizer();
+  el.hookGradeBtn?.addEventListener("click", () => gradeHook(false));
+  el.hookRewriteBtn?.addEventListener("click", () => gradeHook(true));
+  el.oauthConnectBtn?.addEventListener("click", connectYouTube);
+  el.oauthDisconnectBtn?.addEventListener("click", disconnectYouTube);
+  window.addEventListener("message", (e) => {
+    if (e.data === "youtube-connected") refreshOauthStatus();
   });
   el.chatOpenTerminalBtn.addEventListener("click", () => setRightPane("terminal"));
 

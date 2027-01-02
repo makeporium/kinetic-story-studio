@@ -154,6 +154,28 @@ Every completed render is logged to `~/.kinetic-studio/history.db` via [`history
 
 ---
 
+## After Video: Package, Ship & Learn
+
+Open **After Video** in the Studio header. Pick a rendered project in the script bar: the project's script, format, and chapter timings fill in automatically, and every thumbnail, SEO pack, and tracked video you create gets linked to it.
+
+| Tab | What it does |
+| :--- | :--- |
+| **1. Thumbnails** | 3 layouts (Viral Conflict, Torn Dossier, High-CTR Poster) with badge, highlight word, subline, stat tag, face-aware photo crop, and your brand text or logo. **Use this** records the layout you ship. The app warns when a thumbnail repeats the title or shows a number that isn't in the script. |
+| **2. SEO** | AI pack (titles, description, tags, pinned comment, Studio settings). Every title gets a rule score (length, keyword inside the Shorts 40-char cut, match with the opening line, numbers grounded in the script, not a repeat of a past title). Junk tags (`Hinglish`, `viral`, `fyp`, …) are dropped, long-form gets real chapters from beat timings, and **+ English Variant** makes a second pack for wider search. **Ship It**: A/B pack for YouTube Test & Compare, direct upload, and Reels/TikTok cuts with captions lifted out of each app's bottom overlay. |
+| **3. Analytics** | Snapshots (manual, Data API key, or OAuth Studio metrics), **Link What Shipped**, retention curve pasted from Studio (or fetched via OAuth) with each drop mapped to the beat on screen, and **Channel Learnings**: which title angles, layouts, templates, and publish hours earn views at 24h. These learnings are fed back into every SEO, thumbnail, analytics, and idea prompt. |
+| **4. Planner** | Idea queue with duplicate-topic checks against everything you've made, AI topic suggestions, and a next-upload slot based on the latest video's reach verdict. |
+
+In Studio, **Grade Hook** under the narration script scores the first 3 seconds (greeting openers, conflict, specificity, payoff promise, length) before you spend render time, and **AI Rewrites** proposes stronger opening lines.
+
+**Connecting YouTube (optional, for upload + private metrics):** Google Cloud Console → enable *YouTube Data API v3* and *YouTube Analytics API* → Credentials → *OAuth client ID* → **Desktop app**. Paste the Client ID and Secret in **API Settings**, save, then click **Connect YouTube**. Tokens are stored locally in `~/.kinetic-studio/youtube_oauth.json`. Uploads default to **Private**. Analytics API data lags YouTube Studio by about 1-2 days.
+
+Platform cuts (`--caption-y-frac`) re-render the project and need `ffmpeg`/`ffprobe` on `PATH`:
+```bash
+python skills/kinetic-story-director/scripts/render_video.py my-video --mode render --video-only --no-history --caption-y-frac 0.70 --output-name my-video_tiktok
+```
+
+---
+
 ## CLI Workflow
 
 ### 1. Analyze Old Plans & Scaffold Project
